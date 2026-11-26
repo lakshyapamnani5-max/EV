@@ -1,0 +1,22 @@
+{
+  "description": "Firebase Realtime Database lookup and query indexes for VoltEdge EV Dealership ERP",
+  "indexes": {
+    "businesses/$businessId/vehicles": ["chassisNumber", "motorNumber", "status", "branchId", "brand", "purchaseDate"],
+    "businesses/$businessId/spareParts": ["sku", "barcode", "category", "branchId", "availableQty"],
+    "businesses/$businessId/stockMovements": ["date", "itemId", "branchId", "referenceId"],
+    "businesses/$businessId/parties": ["category", "mobile", "name", "branchId"],
+    "businesses/$businessId/partyLedgers": ["partyId", "date", "branchId"],
+    "businesses/$businessId/purchases": ["purchaseDate", "supplierId", "status", "branchId"],
+    "businesses/$businessId/sales": ["invoiceDate", "invoiceNumber", "customerId", "status", "branchId"],
+    "businesses/$businessId/payments": ["date", "category", "partyId", "branchId"],
+    "businesses/$businessId/journalEntries": ["date", "sourceType", "sourceId", "branchId"],
+    "businesses/$businessId/dailyClosings": ["date", "branchId"],
+    "businesses/$businessId/auditLogs": ["createdAt", "entityType", "actorUid"]
+  },
+  "lookupPaths": {
+    "chassisToVehicleId": "businesses/$businessId/indexes/chassisToVehicleId/$normalizedChassis",
+    "motorToVehicleId": "businesses/$businessId/indexes/motorToVehicleId/$normalizedMotor",
+    "skuToSparePartId": "businesses/$businessId/indexes/skuToSparePartId/$normalizedSku",
+    "operationIds": "businesses/$businessId/indexes/operationIds/$operationId"
+  }
+}

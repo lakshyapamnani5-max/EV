@@ -1,0 +1,6 @@
+{
+  "name": "VoltEdge EV Dealership ERP",
+  "description": "Production-ready EV Dealership & Spare Parts Management ERP with inventory, GST invoicing, party ledgers, double-entry accounting, and daily closing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

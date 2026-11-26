@@ -1,0 +1,104 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "businesses": {
+      "$businessId": {
+        "profile": {
+          ".read": "auth != null && root.child('businesses').child($businessId).child('users').child(auth.uid).child('status').val() === 'active'",
+          ".write": "auth != null && root.child('businesses').child($businessId).child('users').child(auth.uid).child('role').val() === 'owner' && root.child('businesses').child($businessId).child('users').child(auth.uid).child('status').val() === 'active'"
+        },
+        "settings": {
+          ".read": "auth != null && root.child('businesses').child($businessId).child('users').child(auth.uid).child('status').val() === 'active'",
+          ".write": "auth != null && root.child('businesses').child($businessId).child('users').child(auth.uid).child('role').val() === 'owner' && root.child('businesses').child($businessId).child('users').child(auth.uid).child('status').val() === 'active'"
+        },
+        "branches": {
+          ".read": "auth != null && root.child('businesses').child($businessId).child('users').child(auth.uid).child('status').val() === 'active'",
+          ".write": "auth != null && root.child('businesses').child($businessId).child('users').child(auth.uid).child('role').val() === 'owner'"
+        },
+        "users": {
+          ".read": "auth != null && root.child('businesses').child($businessId).child('users').child(auth.uid).child('status').val() === 'active'",
+          "$uid": {
+            ".write": "auth != null && root.child('businesses').child($businessId).child('users').child(auth.uid).child('role').val() === 'owner' && newData.child('role').val() !== 'owner'"
+          }
+        },
+        "vehicles": {
+          ".read": "auth != null && (root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('stock').val() === true || root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('billing').val() === true)",
+          ".write": false,
+          ".indexOn": ["chassisNumber", "motorNumber", "status", "branchId", "brand", "purchaseDate"]
+        },
+        "spareParts": {
+          ".read": "auth != null && (root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('stock').val() === true || root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('billing').val() === true || root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('purchases').val() === true)",
+          ".write": false,
+          ".indexOn": ["sku", "barcode", "category", "branchId", "availableQty"]
+        },
+        "stockMovements": {
+          ".read": "auth != null && root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('stock').val() === true",
+          ".write": false,
+          ".indexOn": ["date", "itemId", "branchId", "referenceId"]
+        },
+        "parties": {
+          ".read": "auth != null && root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('parties').val() === true",
+          ".write": false,
+          ".indexOn": ["category", "mobile", "name", "branchId"]
+        },
+        "partyLedgers": {
+          ".read": "auth != null && root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('parties').val() === true",
+          ".write": false,
+          ".indexOn": ["partyId", "date", "branchId"]
+        },
+        "purchases": {
+          ".read": "auth != null && root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('purchases').val() === true",
+          ".write": false,
+          ".indexOn": ["purchaseDate", "supplierId", "status", "branchId"]
+        },
+        "sales": {
+          ".read": "auth != null && (root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('billing').val() === true || root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('reports').val() === true)",
+          ".write": false,
+          ".indexOn": ["invoiceDate", "invoiceNumber", "customerId", "status", "branchId"]
+        },
+        "payments": {
+          ".read": "auth != null && (root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('money').val() === true || root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('reports').val() === true)",
+          ".write": false,
+          ".indexOn": ["date", "category", "partyId", "branchId"]
+        },
+        "journalEntries": {
+          ".read": "auth != null && root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('reports').val() === true",
+          ".write": false,
+          ".indexOn": ["date", "sourceType", "sourceId", "branchId"]
+        },
+        "dailyClosings": {
+          ".read": "auth != null && (root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('money').val() === true || root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('reports').val() === true)",
+          ".write": false,
+          ".indexOn": ["date", "branchId"]
+        },
+        "notifications": {
+          ".read": "auth != null && root.child('businesses').child($businessId).child('users').child(auth.uid).child('status').val() === 'active'",
+          "$notificationId": {
+            "read": {
+              ".write": "auth != null && root.child('businesses').child($businessId).child('users').child(auth.uid).child('status').val() === 'active' && newData.isBoolean()"
+            }
+          }
+        },
+        "auditLogs": {
+          ".read": "auth != null && (root.child('businesses').child($businessId).child('users').child(auth.uid).child('role').val() === 'owner' || root.child('businesses').child($businessId).child('users').child(auth.uid).child('role').val() === 'accountant')",
+          ".write": false,
+          ".indexOn": ["createdAt", "entityType", "actorUid"]
+        },
+        "activeSessions": {
+          ".read": "auth != null && root.child('businesses').child($businessId).child('users').child(auth.uid).child('role').val() === 'owner'",
+          "$uid": {
+            ".read": "auth != null && (auth.uid === $uid || root.child('businesses').child($businessId).child('users').child(auth.uid).child('role').val() === 'owner')",
+            "$sessionId": {
+              ".write": "auth != null && (auth.uid === $uid || root.child('businesses').child($businessId).child('users').child(auth.uid).child('role').val() === 'owner')"
+            }
+          }
+        },
+        "indexes": {
+          ".read": "auth != null && root.child('businesses').child($businessId).child('users').child(auth.uid).child('status').val() === 'active'",
+          ".write": false
+        }
+      }
+    }
+  }
+}
