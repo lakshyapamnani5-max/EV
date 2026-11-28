@@ -81,6 +81,7 @@ export function createEmptyBusinessState(ownerEmail = 'admin@drona.in'): Busines
     notifications: {},
     auditLogs: {},
     activeSessions: {},
+    subscriptionPaymentRequests: {},
     indexes: {
       chassisToVehicleId: {},
       motorToVehicleId: {},

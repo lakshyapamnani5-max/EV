@@ -4,6 +4,8 @@ import {
   ArrowLeft,
   Calendar,
   Check,
+  CheckCircle2,
+  Clock,
   Copy,
   CreditCard,
   Eye,
@@ -15,11 +17,13 @@ import {
   MonitorSmartphone,
   Pencil,
   Plus,
+  QrCode,
   RefreshCw,
   Search,
   ShieldCheck,
   UserCheck,
   X,
+  XCircle,
   Zap,
 } from 'lucide-react';
 import { useErp } from '../../contexts/ErpContext';
@@ -41,10 +45,12 @@ import {
   Select,
 } from '../../components/ui/primitives';
 import { PWAInstallButton } from '../../components/ui/PWAControls';
+import { UpiQrCode } from '../../components/subscription/UpiQrCode';
 import { formatDateIN, formatINR, round2, todayISO } from '../../utils/format';
 import type {
   BusinessDatabaseState,
   SubscriptionCycle,
+  SubscriptionPaymentRequest,
   SubscriptionStatus,
   UserAccount,
   UserRole,
@@ -157,6 +163,12 @@ export function AdminPortalPage() {
   const [paymentAmount, setPaymentAmount] = useState('');
   const [paymentDate, setPaymentDate] = useState(todayISO());
 
+  // Admin UPI QR receiving config & Payment Approval Queue state
+  const [upiId, setUpiId] = useState('');
+  const [upiPayeeName, setUpiPayeeName] = useState('');
+  const [savingUpi, setSavingUpi] = useState(false);
+  const [reviewingReqId, setReviewingReqId] = useState<string | null>(null);
+
   const isAdmin = Boolean(user && user.isPlatformAdmin);
 
   useEffect(() => {
@@ -164,6 +176,13 @@ export function AdminPortalPage() {
       refreshState().catch(() => {});
     }
   }, [isAdmin, refreshState]);
+
+  useEffect(() => {
+    if (state?.adminUpiConfig) {
+      setUpiId(state.adminUpiConfig.upiId || '');
+      setUpiPayeeName(state.adminUpiConfig.payeeName || '');
+    }
+  }, [state?.adminUpiConfig?.upiId, state?.adminUpiConfig?.payeeName]);
 
   const computedFormPlans = useMemo(
     () => calculateSubscriptionPlans(Number(form.yearlyPrice || 0)),
@@ -174,6 +193,18 @@ export function AdminPortalPage() {
     if (!state?.users) return [];
     return Object.values(state.users).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
   }, [state]);
+
+  const paymentRequests = useMemo(() => {
+    if (!state?.subscriptionPaymentRequests) return [];
+    return Object.values(state.subscriptionPaymentRequests).sort(
+      (a, b) => (b.submittedAt || 0) - (a.submittedAt || 0)
+    );
+  }, [state?.subscriptionPaymentRequests]);
+
+  const pendingPaymentRequests = useMemo(
+    () => paymentRequests.filter((r) => r.status === 'Pending'),
+    [paymentRequests]
+  );
 
   const filteredAccounts = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -554,6 +585,65 @@ export function AdminPortalPage() {
     }
   };
 
+  const handleSaveUpiConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingUpi(true);
+    try {
+      const res = (await erpClient.saveAdminUpiConfig({
+        upiId,
+        payeeName: upiPayeeName,
+      })) as { state?: BusinessDatabaseState };
+      if (res.state) {
+        setStateDirectly(res.state);
+      }
+      notify('success', `Saved Admin UPI QR (${upiId.trim().toLowerCase()}).`);
+    } catch (err) {
+      notify('error', (err as Error).message);
+    } finally {
+      setSavingUpi(false);
+    }
+  };
+
+  const handleApprovePaymentRequest = async (req: SubscriptionPaymentRequest) => {
+    setReviewingReqId(req.id);
+    try {
+      const res = (await erpClient.approvePaymentRequest(req.id, req)) as {
+        state?: BusinessDatabaseState;
+      };
+      if (res.state) {
+        setStateDirectly(res.state);
+      }
+      setHighlightUid(req.uid);
+      notify(
+        'success',
+        `Approved ${formatINR(req.amount)} & started ${req.billingCycle} plan for ${req.dealershipName}.`
+      );
+    } catch (err) {
+      notify('error', (err as Error).message);
+    } finally {
+      setReviewingReqId(null);
+    }
+  };
+
+  const handleRejectPaymentRequest = async (req: SubscriptionPaymentRequest) => {
+    setReviewingReqId(req.id);
+    try {
+      const res = (await erpClient.rejectPaymentRequest(
+        req.id,
+        'Payment not verified in UPI statement',
+        req
+      )) as { state?: BusinessDatabaseState };
+      if (res.state) {
+        setStateDirectly(res.state);
+      }
+      notify('info', `Rejected UPI payment request from ${req.dealershipName}.`);
+    } catch (err) {
+      notify('error', (err as Error).message);
+    } finally {
+      setReviewingReqId(null);
+    }
+  };
+
   // Gate: require Platform Admin sign-in
   if (!user || !isAdmin) {
     return (
@@ -745,13 +835,76 @@ export function AdminPortalPage() {
           </Card>
 
           <Card className="p-4">
-            <p className="text-xs font-medium text-[#737373]">Trials &amp; Pending Due</p>
-            <p className="mt-1.5 text-2xl font-semibold tracking-tight num-cell text-[#171717]">
-              {adminStats.trialOrDueCount}
+            <p className="text-xs font-medium text-[#737373]">Pending UPI Approvals</p>
+            <p
+              className={`mt-1.5 text-2xl font-semibold tracking-tight num-cell ${
+                pendingPaymentRequests.length > 0 ? 'text-[#F57C00]' : 'text-[#171717]'
+              }`}
+            >
+              {pendingPaymentRequests.length}
             </p>
-            <p className="mt-1 text-[11px] text-[#737373]">Accounts requiring follow-up</p>
+            <p className="mt-1 text-[11px] text-[#737373]">
+              {adminStats.trialOrDueCount} trial / due accounts
+            </p>
           </Card>
         </section>
+
+        {/* Admin UPI QR Receiving Setup (Customers scan dynamic amount QR generated from this UPI ID) */}
+        <Card className="p-4 lg:p-5">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+            <form onSubmit={handleSaveUpiConfig} className="flex-1 space-y-3">
+              <div className="flex items-center gap-2">
+                <div className="h-8 w-8 rounded-lg bg-[#FFF7ED] text-[#F57C00] flex items-center justify-center shrink-0">
+                  <QrCode className="h-4 w-4" />
+                </div>
+                <div>
+                  <h2 className="font-display text-sm font-semibold text-[#171717]">
+                    Admin UPI QR Payment Setup
+                  </h2>
+                  <p className="text-[11px] text-[#737373]">
+                    Enter your receiving UPI ID. Customers get a scannable QR pre-filled with their
+                    chosen package amount and wait for your approval before the plan starts.
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+                <div className="sm:col-span-5">
+                  <Label htmlFor="admin-upi-id">Admin UPI ID</Label>
+                  <Input
+                    id="admin-upi-id"
+                    required
+                    value={upiId}
+                    onChange={(e) => setUpiId(e.target.value)}
+                  />
+                </div>
+                <div className="sm:col-span-4">
+                  <Label htmlFor="admin-upi-name">Payee / Business Name</Label>
+                  <Input
+                    id="admin-upi-name"
+                    required
+                    value={upiPayeeName}
+                    onChange={(e) => setUpiPayeeName(e.target.value)}
+                  />
+                </div>
+                <div className="sm:col-span-3">
+                  <Button type="submit" className="w-full h-9" disabled={savingUpi}>
+                    {savingUpi ? 'Saving...' : 'Save UPI QR'}
+                  </Button>
+                </div>
+              </div>
+            </form>
+
+            <div className="flex items-center justify-center lg:pl-5 lg:border-l lg:border-[#E5E7EB]">
+              <UpiQrCode
+                upiId={upiId || state?.adminUpiConfig?.upiId || ''}
+                payeeName={upiPayeeName || state?.adminUpiConfig?.payeeName || 'Drona EV ERP'}
+                size={96}
+                compact
+              />
+            </div>
+          </div>
+        </Card>
 
         {/* ALL-IN-ONE-SCREEN WORKSPACE: Provision / Edit Form (Left) + Provisioned Accounts List (Right) */}
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
@@ -1121,8 +1274,99 @@ export function AdminPortalPage() {
             </Card>
           </div>
 
-          {/* RIGHT PANEL: Always-visible Provisioned Accounts List */}
+          {/* RIGHT PANEL: Pending Payment Approvals + Provisioned Accounts List */}
           <section aria-label="Provisioned accounts list" className="xl:col-span-7 space-y-4">
+            {/* Pending Customer UPI Payment Approvals Queue */}
+            <Card
+              className={`p-4 space-y-3 ${
+                pendingPaymentRequests.length > 0
+                  ? 'border-[#F57C00] bg-[#FFF7ED]/25'
+                  : ''
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Clock
+                    className={`h-4 w-4 ${
+                      pendingPaymentRequests.length > 0 ? 'text-[#F57C00]' : 'text-[#737373]'
+                    }`}
+                  />
+                  <div>
+                    <h2 className="font-display text-sm font-semibold text-[#171717]">
+                      Pending UPI Payment Approvals ({pendingPaymentRequests.length})
+                    </h2>
+                    <p className="text-[11px] text-[#737373]">
+                      Customer subscriptions stay paused until you verify the UTR and click Approve
+                      &amp; Start Plan.
+                    </p>
+                  </div>
+                </div>
+                {paymentRequests.length > pendingPaymentRequests.length && (
+                  <span className="text-[11px] text-[#737373]">
+                    {paymentRequests.filter((r) => r.status === 'Approved').length} approved ·{' '}
+                    {paymentRequests.filter((r) => r.status === 'Rejected').length} rejected
+                  </span>
+                )}
+              </div>
+
+              {pendingPaymentRequests.length === 0 ? (
+                <p className="text-xs text-[#737373] py-1">
+                  No customer UPI payments waiting for approval right now.
+                </p>
+              ) : (
+                <div className="space-y-2.5">
+                  {pendingPaymentRequests.map((req) => {
+                    const busy = reviewingReqId === req.id;
+                    return (
+                      <div
+                        key={req.id}
+                        className="p-3.5 rounded-lg bg-white border border-[#FED7AA] flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                      >
+                        <div className="min-w-0 space-y-0.5 text-xs">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-semibold text-[#171717]">
+                              {req.dealershipName}
+                            </span>
+                            <span className="text-[#737373]">· {req.billingCycle} Plan</span>
+                            <span className="font-semibold text-[#F57C00] num-cell">
+                              {formatINR(req.amount)}
+                            </span>
+                          </div>
+                          <p className="font-mono text-[11px] text-[#525252]">
+                            {req.email} · UTR:{' '}
+                            <strong className="text-[#171717]">{req.utrReference}</strong>
+                          </p>
+                          <p className="text-[11px] text-[#737373]">
+                            Submitted {formatDateIN(req.submittedDate)} · Paid to {req.upiId}
+                          </p>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          <Button
+                            size="sm"
+                            disabled={busy}
+                            onClick={() => handleApprovePaymentRequest(req)}
+                          >
+                            <CheckCircle2 className="h-3.5 w-3.5" />
+                            <span>{busy ? 'Approving...' : 'Approve & Start Plan'}</span>
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            disabled={busy}
+                            onClick={() => handleRejectPaymentRequest(req)}
+                          >
+                            <XCircle className="h-3.5 w-3.5 text-[#DC2626]" />
+                            <span>Reject</span>
+                          </Button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </Card>
+
             <Card className="p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>

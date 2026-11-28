@@ -30,12 +30,20 @@ import {
 } from '../billing/engine';
 import {
   applySubscriptionPayment,
+  approveSubscriptionPaymentRequest,
   buildAccountSubscription,
+  createSubscriptionPaymentRequest,
   evaluateLoginAllowance,
+  rejectSubscriptionPaymentRequest,
   sanitizeMaxLogins,
   selectCustomerSubscriptionPlan,
+  validateUpiId,
 } from '../admin/provisioning';
-import type { SubscriptionCycle } from '../../types';
+import type {
+  AdminUpiConfig,
+  SubscriptionCycle,
+  SubscriptionPaymentRequest,
+} from '../../types';
 import { generateId, todayISO } from '../../utils/format';
 
 export type SessionMode = 'firebase' | 'sandbox';
@@ -270,6 +278,8 @@ function normalizeRtdbState(raw: Partial<BusinessDatabaseState>): BusinessDataba
     notifications: raw.notifications || {},
     auditLogs: raw.auditLogs || {},
     activeSessions: raw.activeSessions || {},
+    adminUpiConfig: raw.adminUpiConfig,
+    subscriptionPaymentRequests: raw.subscriptionPaymentRequests || {},
     indexes: {
       chassisToVehicleId: raw.indexes?.chassisToVehicleId || {},
       motorToVehicleId: raw.indexes?.motorToVehicleId || {},
@@ -521,6 +531,15 @@ export const erpClient = {
             }
           }
           state.users = mergeUsersMap(localServerState.users, state.users);
+        }
+        if (!state.adminUpiConfig && localServerState?.adminUpiConfig) {
+          state.adminUpiConfig = localServerState.adminUpiConfig;
+        }
+        if (localServerState?.subscriptionPaymentRequests) {
+          state.subscriptionPaymentRequests = {
+            ...localServerState.subscriptionPaymentRequests,
+            ...(state.subscriptionPaymentRequests || {}),
+          };
         }
       } catch {
         // Ignore if server mirror unreachable
@@ -1449,6 +1468,314 @@ export const erpClient = {
         refreshed.users = mergeUsersMap(refreshed.users, { [uid]: rtdbUpdatedUser });
         const { issuedPassword: _hidden, ...safeRtdbUser } = rtdbUpdatedUser;
         return { user: safeRtdbUser, state: refreshed };
+      }
+      throw apiErr;
+    }
+  },
+
+  async saveAdminUpiConfig(payload: {
+    upiId: string;
+    payeeName: string;
+  }): Promise<{ adminUpiConfig: AdminUpiConfig; state: BusinessDatabaseState }> {
+    const upiId = validateUpiId(payload.upiId);
+    const payeeName = String(payload.payeeName || 'Drona EV ERP').trim().slice(0, 60);
+    if (!payeeName) {
+      throw new Error('Payee / business name is required.');
+    }
+
+    const nextConfig: AdminUpiConfig = {
+      upiId,
+      payeeName,
+      updatedAt: Date.now(),
+      updatedBy: activeFirebaseUser?.email || 'Admin',
+    };
+
+    if (isFirebaseConfigured) {
+      const services = getFirebaseServices();
+      if (services && services.auth.currentUser) {
+        try {
+          await set(
+            ref(services.rtdb, `${getBusinessPath()}/adminUpiConfig`),
+            stripUndefinedDeep(nextConfig)
+          );
+        } catch (e) {
+          console.warn('RTDB saveAdminUpiConfig error:', e);
+        }
+      }
+    }
+
+    try {
+      const res = await apiRequest<{
+        adminUpiConfig: AdminUpiConfig;
+        state: BusinessDatabaseState;
+      }>('/api/admin/upi-config', {
+        method: 'PUT',
+        body: { upiId, payeeName },
+      });
+      if (res.state) {
+        res.state.adminUpiConfig = nextConfig;
+      }
+      return { adminUpiConfig: res.adminUpiConfig || nextConfig, state: res.state };
+    } catch (apiErr) {
+      if (currentMode === 'firebase') {
+        const refreshed = await this.getState();
+        refreshed.adminUpiConfig = nextConfig;
+        return { adminUpiConfig: nextConfig, state: refreshed };
+      }
+      throw apiErr;
+    }
+  },
+
+  async submitCustomerPaymentRequest(
+    uid: string,
+    payload: {
+      billingCycle: SubscriptionCycle;
+      utrReference: string;
+      upiId: string;
+      paymentMethod?: string;
+      email?: string;
+      subscription?: UserAccount['subscription'];
+    }
+  ): Promise<{ request: SubscriptionPaymentRequest; state: BusinessDatabaseState }> {
+    let createdRequest: SubscriptionPaymentRequest | null = null;
+
+    if (isFirebaseConfigured) {
+      const services = getFirebaseServices();
+      if (services && services.auth.currentUser) {
+        try {
+          const userSnap = await get(ref(services.rtdb, `${getBusinessPath()}/users/${uid}`));
+          const current = userSnap.exists() ? (userSnap.val() as UserAccount) : null;
+          const sub = current?.subscription || payload.subscription;
+          if (sub) {
+            createdRequest = createSubscriptionPaymentRequest({
+              uid,
+              email: current?.email || payload.email || '',
+              subscription: sub,
+              billingCycle: payload.billingCycle,
+              upiId: payload.upiId,
+              utrReference: payload.utrReference,
+              paymentMethod: payload.paymentMethod || 'UPI QR',
+              submittedDate: todayISO(),
+            });
+            await set(
+              ref(
+                services.rtdb,
+                `${getBusinessPath()}/subscriptionPaymentRequests/${createdRequest.id}`
+              ),
+              stripUndefinedDeep(createdRequest)
+            );
+          }
+        } catch (e) {
+          if (
+            (e as Error).message?.includes('UPI') ||
+            (e as Error).message?.includes('UTR') ||
+            (e as Error).message?.includes('pricing')
+          ) {
+            throw e;
+          }
+          console.warn('RTDB submitCustomerPaymentRequest error:', e);
+        }
+      }
+    }
+
+    try {
+      const res = await apiRequest<{
+        request: SubscriptionPaymentRequest;
+        state: BusinessDatabaseState;
+      }>('/api/subscription/submit-payment', {
+        method: 'POST',
+        body: {
+          billingCycle: payload.billingCycle,
+          utrReference: payload.utrReference,
+          upiId: payload.upiId,
+          paymentMethod: payload.paymentMethod || 'UPI QR',
+          requestId: createdRequest?.id,
+        },
+      });
+      const finalReq = createdRequest || res.request;
+      if (res.state) {
+        res.state.subscriptionPaymentRequests = {
+          ...(res.state.subscriptionPaymentRequests || {}),
+          [finalReq.id]: finalReq,
+        };
+      }
+      return { request: finalReq, state: res.state };
+    } catch (apiErr) {
+      if (currentMode === 'firebase' && createdRequest) {
+        const refreshed = await this.getState();
+        refreshed.subscriptionPaymentRequests = {
+          ...(refreshed.subscriptionPaymentRequests || {}),
+          [createdRequest.id]: createdRequest,
+        };
+        return { request: createdRequest, state: refreshed };
+      }
+      throw apiErr;
+    }
+  },
+
+  async approvePaymentRequest(
+    requestId: string,
+    requestFallback?: SubscriptionPaymentRequest
+  ): Promise<{
+    request: SubscriptionPaymentRequest;
+    account?: UserAccount;
+    state: BusinessDatabaseState;
+  }> {
+    let rtdbApprovedReq: SubscriptionPaymentRequest | null = null;
+    let rtdbUpdatedAccount: UserAccount | null = null;
+
+    if (isFirebaseConfigured) {
+      const services = getFirebaseServices();
+      if (services && services.auth.currentUser) {
+        try {
+          const reqRef = ref(
+            services.rtdb,
+            `${getBusinessPath()}/subscriptionPaymentRequests/${requestId}`
+          );
+          const reqSnap = await get(reqRef);
+          const existingReq: SubscriptionPaymentRequest | null = reqSnap.exists()
+            ? (reqSnap.val() as SubscriptionPaymentRequest)
+            : requestFallback || null;
+
+          if (existingReq) {
+            const userRef = ref(services.rtdb, `${getBusinessPath()}/users/${existingReq.uid}`);
+            const userSnap = await get(userRef);
+            if (userSnap.exists()) {
+              const current = userSnap.val() as UserAccount;
+              if (current.subscription) {
+                const { subscription: nextSub, request: approvedReq } =
+                  approveSubscriptionPaymentRequest(
+                    current.subscription,
+                    existingReq,
+                    activeFirebaseUser?.email || 'Admin',
+                    todayISO()
+                  );
+                rtdbApprovedReq = stripUndefinedDeep(approvedReq);
+                rtdbUpdatedAccount = stripUndefinedDeep({
+                  ...current,
+                  status: 'active',
+                  subscription: nextSub,
+                  updatedAt: Date.now(),
+                });
+                await set(userRef, rtdbUpdatedAccount);
+                await set(reqRef, rtdbApprovedReq);
+              }
+            }
+          }
+        } catch (e) {
+          if ((e as Error).message?.includes('already')) throw e;
+          console.warn('RTDB approvePaymentRequest error:', e);
+        }
+      }
+    }
+
+    try {
+      const res = await apiRequest<{
+        request: SubscriptionPaymentRequest;
+        account?: UserAccount;
+        state: BusinessDatabaseState;
+      }>(`/api/admin/payment-requests/${encodeURIComponent(requestId)}/approve`, {
+        method: 'POST',
+        body: requestFallback ? { request: requestFallback } : {},
+      });
+      if (rtdbUpdatedAccount && res.state) {
+        res.state.users = mergeUsersMap(res.state.users, {
+          [rtdbUpdatedAccount.uid]: rtdbUpdatedAccount,
+        });
+      }
+      if (rtdbApprovedReq && res.state) {
+        res.state.subscriptionPaymentRequests = {
+          ...(res.state.subscriptionPaymentRequests || {}),
+          [rtdbApprovedReq.id]: rtdbApprovedReq,
+        };
+      }
+      return {
+        request: rtdbApprovedReq || res.request,
+        account: rtdbUpdatedAccount || res.account,
+        state: res.state,
+      };
+    } catch (apiErr) {
+      if (currentMode === 'firebase' && rtdbApprovedReq) {
+        const refreshed = await this.getState();
+        if (rtdbUpdatedAccount) {
+          refreshed.users = mergeUsersMap(refreshed.users, {
+            [rtdbUpdatedAccount.uid]: rtdbUpdatedAccount,
+          });
+        }
+        refreshed.subscriptionPaymentRequests = {
+          ...(refreshed.subscriptionPaymentRequests || {}),
+          [rtdbApprovedReq.id]: rtdbApprovedReq,
+        };
+        return {
+          request: rtdbApprovedReq,
+          account: rtdbUpdatedAccount || undefined,
+          state: refreshed,
+        };
+      }
+      throw apiErr;
+    }
+  },
+
+  async rejectPaymentRequest(
+    requestId: string,
+    reason?: string,
+    requestFallback?: SubscriptionPaymentRequest
+  ): Promise<{ request: SubscriptionPaymentRequest; state: BusinessDatabaseState }> {
+    let rtdbRejectedReq: SubscriptionPaymentRequest | null = null;
+
+    if (isFirebaseConfigured) {
+      const services = getFirebaseServices();
+      if (services && services.auth.currentUser) {
+        try {
+          const reqRef = ref(
+            services.rtdb,
+            `${getBusinessPath()}/subscriptionPaymentRequests/${requestId}`
+          );
+          const reqSnap = await get(reqRef);
+          const existingReq: SubscriptionPaymentRequest | null = reqSnap.exists()
+            ? (reqSnap.val() as SubscriptionPaymentRequest)
+            : requestFallback || null;
+
+          if (existingReq) {
+            rtdbRejectedReq = stripUndefinedDeep(
+              rejectSubscriptionPaymentRequest(
+                existingReq,
+                activeFirebaseUser?.email || 'Admin',
+                reason
+              )
+            );
+            await set(reqRef, rtdbRejectedReq);
+          }
+        } catch (e) {
+          if ((e as Error).message?.includes('already')) throw e;
+          console.warn('RTDB rejectPaymentRequest error:', e);
+        }
+      }
+    }
+
+    try {
+      const res = await apiRequest<{
+        request: SubscriptionPaymentRequest;
+        state: BusinessDatabaseState;
+      }>(`/api/admin/payment-requests/${encodeURIComponent(requestId)}/reject`, {
+        method: 'POST',
+        body: { reason, request: requestFallback },
+      });
+      if (rtdbRejectedReq && res.state) {
+        res.state.subscriptionPaymentRequests = {
+          ...(res.state.subscriptionPaymentRequests || {}),
+          [rtdbRejectedReq.id]: rtdbRejectedReq,
+        };
+      }
+      return { request: rtdbRejectedReq || res.request, state: res.state };
+    } catch (apiErr) {
+      if (currentMode === 'firebase' && rtdbRejectedReq) {
+        const refreshed = await this.getState();
+        refreshed.subscriptionPaymentRequests = {
+          ...(refreshed.subscriptionPaymentRequests || {}),
+          [rtdbRejectedReq.id]: rtdbRejectedReq,
+        };
+        return { request: rtdbRejectedReq, state: refreshed };
       }
       throw apiErr;
     }

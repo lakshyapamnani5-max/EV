@@ -382,3 +382,128 @@ export function evaluateLoginAllowance(params: {
 
   return { allowed: true, maxAllowed, activeCount };
 }
+
+const UPI_VPA_REGEX = /^[a-zA-Z0-9.\-_]{2,256}@[a-zA-Z]{2,64}$/;
+
+export function validateUpiId(rawUpiId: string): string {
+  const cleaned = String(rawUpiId || '').trim().toLowerCase();
+  if (!UPI_VPA_REGEX.test(cleaned)) {
+    throw new Error('Please enter a valid UPI ID (for example: name@okaxis or merchant@ybl).');
+  }
+  return cleaned;
+}
+
+export function buildUpiPaymentUri(params: {
+  upiId: string;
+  payeeName: string;
+  amount: number;
+  note?: string;
+}): string {
+  const pa = validateUpiId(params.upiId);
+  const amt = round2(Number(params.amount));
+  if (!Number.isFinite(amt) || amt <= 0) {
+    throw new Error('Payment amount must be greater than zero.');
+  }
+  const pn = (params.payeeName || 'Drona EV ERP').trim().slice(0, 60);
+  const tn = (params.note || 'EV ERP Subscription').trim().slice(0, 80);
+  const query = new URLSearchParams({
+    pa,
+    pn,
+    am: amt.toFixed(2),
+    cu: 'INR',
+    tn,
+  });
+  return `upi://pay?${query.toString()}`;
+}
+
+export function createSubscriptionPaymentRequest(params: {
+  uid: string;
+  email: string;
+  subscription: AccountSubscription;
+  billingCycle: SubscriptionCycle;
+  upiId: string;
+  utrReference: string;
+  paymentMethod?: string;
+  submittedDate?: string;
+}): import('../../types').SubscriptionPaymentRequest {
+  const plans = resolveSubscriptionPlanPrices(params.subscription);
+  const amount = getPriceForCycle(plans, params.billingCycle);
+  if (amount <= 0) {
+    throw new Error('Subscription package pricing has not been configured by the administrator yet.');
+  }
+
+  const utr = String(params.utrReference || '').trim();
+  if (utr.length < 4) {
+    throw new Error('Please enter a valid UPI Transaction ID / UTR reference (min 4 characters).');
+  }
+
+  const upiId = validateUpiId(params.upiId);
+  return {
+    id: generateId('payreq'),
+    uid: params.uid,
+    email: params.email.trim().toLowerCase(),
+    dealershipName: params.subscription.dealershipName || params.email,
+    billingCycle: params.billingCycle,
+    amount,
+    upiId,
+    utrReference: utr,
+    paymentMethod: params.paymentMethod || 'UPI QR',
+    submittedAt: Date.now(),
+    submittedDate: params.submittedDate || todayISO(),
+    status: 'Pending',
+  };
+}
+
+export function approveSubscriptionPaymentRequest(
+  subscription: AccountSubscription,
+  request: import('../../types').SubscriptionPaymentRequest,
+  reviewerEmail: string,
+  approvalDate = todayISO()
+): {
+  subscription: AccountSubscription;
+  request: import('../../types').SubscriptionPaymentRequest;
+} {
+  if (request.status !== 'Pending') {
+    throw new Error(`This payment request is already ${request.status.toLowerCase()}.`);
+  }
+
+  const activatedSubscription = selectCustomerSubscriptionPlan(
+    subscription,
+    request.billingCycle,
+    {
+      payNow: true,
+      paymentMethod: request.paymentMethod || 'UPI QR',
+      reference: request.utrReference,
+      paymentDate: approvalDate,
+      recordedBy: `Approved by ${reviewerEmail}`,
+    }
+  );
+
+  return {
+    subscription: activatedSubscription,
+    request: {
+      ...request,
+      status: 'Approved',
+      reviewedAt: Date.now(),
+      reviewedBy: reviewerEmail,
+    },
+  };
+}
+
+export function rejectSubscriptionPaymentRequest(
+  request: import('../../types').SubscriptionPaymentRequest,
+  reviewerEmail: string,
+  reason?: string
+): import('../../types').SubscriptionPaymentRequest {
+  if (request.status !== 'Pending') {
+    throw new Error(`This payment request is already ${request.status.toLowerCase()}.`);
+  }
+  return {
+    ...request,
+    status: 'Rejected',
+    reviewedAt: Date.now(),
+    reviewedBy: reviewerEmail,
+    rejectionReason: reason?.trim() || 'Payment could not be verified by administrator.',
+  };
+}
+

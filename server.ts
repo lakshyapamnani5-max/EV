@@ -27,10 +27,14 @@ import {
 } from './src/services/billing/engine';
 import {
   applySubscriptionPayment,
+  approveSubscriptionPaymentRequest,
   buildAccountSubscription,
+  createSubscriptionPaymentRequest,
   evaluateLoginAllowance,
+  rejectSubscriptionPaymentRequest,
   sanitizeMaxLogins,
   selectCustomerSubscriptionPlan,
+  validateUpiId,
 } from './src/services/admin/provisioning';
 import { generateId, todayISO } from './src/utils/format';
 
@@ -1264,7 +1268,40 @@ async function startServer() {
     }
   );
 
-  // Customer-side subscription package selection & payment (Monthly / Quarterly / Yearly)
+  // Admin UPI QR Setup (Platform Admin only)
+  app.put('/api/admin/upi-config', requireAuth, requirePlatformAdmin, async (req: AuthedRequest, res) => {
+    try {
+      const config = await withBusinessLock(() => {
+        const upiId = validateUpiId(String(req.body?.upiId || ''));
+        const payeeName = String(req.body?.payeeName || dbState.profile.businessName || 'Drona EV ERP')
+          .trim()
+          .slice(0, 60);
+        if (!payeeName) {
+          throw new Error('Payee / business name is required for UPI QR.');
+        }
+        const nextConfig = {
+          upiId,
+          payeeName,
+          updatedAt: Date.now(),
+          updatedBy: req.user!.email,
+        };
+        dbState.adminUpiConfig = nextConfig;
+        appendAuditLog(dbState, req.user!, {
+          action: 'ADMIN_UPI_CONFIG_UPDATED',
+          entityType: 'upi_config',
+          entityId: 'admin_upi',
+          summary: `Configured Admin UPI QR receiving ID: ${upiId} (${payeeName})`,
+          branchId: DEFAULT_BRANCH_ID,
+        });
+        return nextConfig;
+      });
+      res.json({ adminUpiConfig: config, state: dbState });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  // Customer-side subscription package switch (does NOT self-activate; payment requires Admin approval)
   app.post('/api/subscription/select-plan', requireAuth, async (req: AuthedRequest, res) => {
     try {
       const updatedUser = await withBusinessLock(() => {
@@ -1279,23 +1316,19 @@ async function startServer() {
           throw new Error('Please select Monthly, Quarterly, or Yearly billing cycle.');
         }
 
-        const payNow = Boolean(req.body?.payNow);
+        // Security: customers can only switch target cycle here; plan activation requires Admin approval
         target.subscription = selectCustomerSubscriptionPlan(target.subscription, cycle, {
-          payNow,
-          paymentMethod: req.body?.paymentMethod ? String(req.body.paymentMethod) : 'UPI',
-          reference: req.body?.reference ? String(req.body.reference) : undefined,
+          payNow: false,
           paymentDate: req.body?.paymentDate ? String(req.body.paymentDate) : todayISO(),
           recordedBy: target.email,
         });
         target.updatedAt = Date.now();
 
         appendAuditLog(dbState, req.user!, {
-          action: payNow ? 'CUSTOMER_SUBSCRIPTION_PAID' : 'CUSTOMER_PLAN_SELECTED',
+          action: 'CUSTOMER_PLAN_SELECTED',
           entityType: 'account',
           entityId: target.uid,
-          summary: payNow
-            ? `${target.email} paid ₹${target.subscription.planAmount} for ${cycle} plan`
-            : `${target.email} switched subscription package to ${cycle} (₹${target.subscription.planAmount})`,
+          summary: `${target.email} selected ${cycle} package (₹${target.subscription.planAmount})`,
           branchId: DEFAULT_BRANCH_ID,
         });
 
@@ -1307,6 +1340,166 @@ async function startServer() {
       res.status(400).json({ error: (err as Error).message });
     }
   });
+
+  // Customer submits UPI QR payment proof -> waits in Pending state until Platform Admin approves
+  app.post('/api/subscription/submit-payment', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const requestRecord = await withBusinessLock(() => {
+        const target = findAccountByUidOrEmail(req.user!.uid, req.user!.email);
+        if (!target) throw new Error('Account not found.');
+        if (!target.subscription) {
+          throw new Error('No subscription schedule is assigned to this account yet.');
+        }
+
+        const cycle = req.body?.billingCycle as 'Monthly' | 'Quarterly' | 'Yearly';
+        if (cycle !== 'Monthly' && cycle !== 'Quarterly' && cycle !== 'Yearly') {
+          throw new Error('Please select Monthly, Quarterly, or Yearly billing cycle.');
+        }
+
+        const upiId = String(req.body?.upiId || dbState.adminUpiConfig?.upiId || '').trim();
+        if (!upiId) {
+          throw new Error('Admin UPI ID is not configured yet. Please contact the administrator.');
+        }
+
+        const pendingReq = createSubscriptionPaymentRequest({
+          uid: target.uid,
+          email: target.email,
+          subscription: target.subscription,
+          billingCycle: cycle,
+          upiId,
+          utrReference: String(req.body?.utrReference || ''),
+          paymentMethod: req.body?.paymentMethod ? String(req.body.paymentMethod) : 'UPI QR',
+          submittedDate: todayISO(),
+        });
+
+        // Allow client-generated ID when synced with Firebase RTDB to avoid duplicates
+        if (req.body?.requestId && typeof req.body.requestId === 'string') {
+          pendingReq.id = req.body.requestId.slice(0, 80);
+        }
+
+        if (!dbState.subscriptionPaymentRequests) dbState.subscriptionPaymentRequests = {};
+        dbState.subscriptionPaymentRequests[pendingReq.id] = pendingReq;
+
+        // Add notification for Platform Admin
+        const notifId = generateId('notif');
+        dbState.notifications[notifId] = {
+          id: notifId,
+          businessId: dbState.profile.id,
+          branchId: DEFAULT_BRANCH_ID,
+          title: 'Subscription Payment Pending Approval',
+          message: `${pendingReq.dealershipName} submitted ₹${pendingReq.amount} (${cycle}) · UTR: ${pendingReq.utrReference}`,
+          severity: 'warning',
+          read: false,
+          createdAt: Date.now(),
+        };
+
+        appendAuditLog(dbState, req.user!, {
+          action: 'CUSTOMER_PAYMENT_SUBMITTED',
+          entityType: 'payment_request',
+          entityId: pendingReq.id,
+          summary: `${target.email} submitted ₹${pendingReq.amount} (${cycle}) UPI payment (UTR: ${pendingReq.utrReference}) awaiting Admin approval`,
+          branchId: DEFAULT_BRANCH_ID,
+        });
+
+        return pendingReq;
+      });
+      res.status(201).json({ request: requestRecord, state: sanitizeStateForUser(dbState, req.user) });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  // Platform Admin approves customer payment -> ONLY NOW does the customer's plan start/activate
+  app.post(
+    '/api/admin/payment-requests/:id/approve',
+    requireAuth,
+    requirePlatformAdmin,
+    async (req: AuthedRequest, res) => {
+      try {
+        const result = await withBusinessLock(() => {
+          const reqId = String(req.params.id);
+          if (!dbState.subscriptionPaymentRequests) dbState.subscriptionPaymentRequests = {};
+          let existingReq = dbState.subscriptionPaymentRequests[reqId];
+
+          if (!existingReq && req.body?.request) {
+            existingReq = req.body.request;
+          }
+          if (!existingReq) throw new Error('Payment approval request not found.');
+
+          const target = findAccountByUidOrEmail(existingReq.uid, existingReq.email);
+          if (!target || !target.subscription) {
+            throw new Error('Customer account or subscription record not found.');
+          }
+
+          const { subscription: activatedSub, request: approvedReq } =
+            approveSubscriptionPaymentRequest(
+              target.subscription,
+              existingReq,
+              req.user!.email,
+              todayISO()
+            );
+
+          target.subscription = activatedSub;
+          if (target.status === 'inactive') target.status = 'active';
+          target.updatedAt = Date.now();
+          dbState.subscriptionPaymentRequests[approvedReq.id] = approvedReq;
+
+          appendAuditLog(dbState, req.user!, {
+            action: 'ADMIN_PAYMENT_APPROVED',
+            entityType: 'payment_request',
+            entityId: approvedReq.id,
+            summary: `Approved ₹${approvedReq.amount} (${approvedReq.billingCycle}) UPI payment (UTR: ${approvedReq.utrReference}) for ${target.email} — Plan Activated`,
+            branchId: DEFAULT_BRANCH_ID,
+          });
+
+          return { request: approvedReq, account: target };
+        });
+        res.json({ ...result, state: dbState });
+      } catch (err) {
+        res.status(400).json({ error: (err as Error).message });
+      }
+    }
+  );
+
+  // Platform Admin rejects customer payment -> plan does NOT start
+  app.post(
+    '/api/admin/payment-requests/:id/reject',
+    requireAuth,
+    requirePlatformAdmin,
+    async (req: AuthedRequest, res) => {
+      try {
+        const rejected = await withBusinessLock(() => {
+          const reqId = String(req.params.id);
+          if (!dbState.subscriptionPaymentRequests) dbState.subscriptionPaymentRequests = {};
+          let existingReq = dbState.subscriptionPaymentRequests[reqId];
+          if (!existingReq && req.body?.request) {
+            existingReq = req.body.request;
+          }
+          if (!existingReq) throw new Error('Payment approval request not found.');
+
+          const updatedReq = rejectSubscriptionPaymentRequest(
+            existingReq,
+            req.user!.email,
+            req.body?.reason ? String(req.body.reason) : undefined
+          );
+          dbState.subscriptionPaymentRequests[updatedReq.id] = updatedReq;
+
+          appendAuditLog(dbState, req.user!, {
+            action: 'ADMIN_PAYMENT_REJECTED',
+            entityType: 'payment_request',
+            entityId: updatedReq.id,
+            summary: `Rejected ₹${updatedReq.amount} (${updatedReq.billingCycle}) payment (UTR: ${updatedReq.utrReference}) for ${updatedReq.email}`,
+            branchId: DEFAULT_BRANCH_ID,
+          });
+
+          return updatedReq;
+        });
+        res.json({ request: rejected, state: dbState });
+      } catch (err) {
+        res.status(400).json({ error: (err as Error).message });
+      }
+    }
+  );
 
   app.post('/api/notifications/read-all', requireAuth, (_req, res) => {
     for (const n of Object.values(dbState.notifications)) {

@@ -19,6 +19,7 @@ import {
   Building2,
   Users,
   Calendar,
+  Clock,
   CreditCard,
 } from 'lucide-react';
 import { useErp } from '../../contexts/ErpContext';
@@ -39,6 +40,17 @@ export function DashboardPage() {
     () => resolveSubscriptionPlanPrices(customerSub),
     [customerSub]
   );
+  const customerPendingPayment = useMemo(() => {
+    if (!user || isAdmin || !state?.subscriptionPaymentRequests) return undefined;
+    const lowerEmail = user.email.toLowerCase();
+    return Object.values(state.subscriptionPaymentRequests)
+      .filter(
+        (req) =>
+          req.status === 'Pending' &&
+          (req.uid === user.uid || req.email.toLowerCase() === lowerEmail)
+      )
+      .sort((a, b) => (b.submittedAt || 0) - (a.submittedAt || 0))[0];
+  }, [user, isAdmin, state?.subscriptionPaymentRequests]);
 
   const adminAccounts = useMemo(() => {
     if (!state) return [];
@@ -412,6 +424,27 @@ export function DashboardPage() {
               </p>
             </div>
           </div>
+
+          {customerPendingPayment && (
+            <div className="mt-3 px-3.5 py-2.5 rounded-lg bg-[#FFFBEB] border border-[#FDE68A] flex flex-wrap items-center justify-between gap-2 text-xs text-[#92400E]">
+              <div className="flex items-center gap-2">
+                <Clock className="h-3.5 w-3.5 text-[#D97706] shrink-0" />
+                <span>
+                  UPI payment of <strong>{formatINR(customerPendingPayment.amount)}</strong> for{' '}
+                  <strong>{customerPendingPayment.billingCycle}</strong> (UTR:{' '}
+                  <span className="font-mono">{customerPendingPayment.utrReference}</span>) is
+                  waiting for Admin approval — your plan starts once approved.
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => navigate('/settings?tab=subscription')}
+                className="font-semibold text-[#B45309] hover:underline whitespace-nowrap cursor-pointer"
+              >
+                View Status →
+              </button>
+            </div>
+          )}
 
           {customerPlanPrices.yearly > 0 && (
             <div className="mt-3 pt-3 border-t border-[#F1F5F9] flex flex-wrap items-center justify-between gap-2 text-xs num-cell">

@@ -866,3 +866,98 @@ test('Subscription yearly pricing auto-divides Quarterly and Monthly with +₹50
   assert.equal(paidMonthly.paymentHistory?.[0].reference, 'UTR123456');
 });
 
+test('UPI QR payment URI, pending submission gate, rejection, and Admin approval plan activation', async () => {
+  const {
+    approveSubscriptionPaymentRequest,
+    buildAccountSubscription,
+    buildUpiPaymentUri,
+    createSubscriptionPaymentRequest,
+    rejectSubscriptionPaymentRequest,
+    validateUpiId,
+  } = await import('../../src/services/admin/provisioning');
+
+  // 1. Validate Admin UPI IDs
+  assert.equal(validateUpiId('DronaEV@okaxis'), 'dronaev@okaxis');
+  assert.throws(() => validateUpiId('invalid-upi-without-at'), /valid UPI ID/i);
+
+  // 2. Build dynamic NPCI UPI URI with exact package amount
+  const uri = buildUpiPaymentUri({
+    upiId: 'dronaev@okaxis',
+    payeeName: 'Drona EV Motors',
+    amount: 2625,
+    note: 'Quarterly Plan Smart Motors',
+  });
+  assert.match(uri, /^upi:\/\/pay\?/);
+  assert.match(uri, /pa=dronaev%40okaxis/);
+  assert.match(uri, /am=2625\.00/);
+  assert.match(uri, /cu=INR/);
+
+  // 3. Setup customer in Trial with ₹8,500/yr base rate -> Quarterly = ₹2,625
+  const trialSub = buildAccountSubscription({
+    dealershipName: 'Smart Motors',
+    planName: 'EV Dealership Pro',
+    billingCycle: 'Yearly',
+    trialStartDate: '2026-11-28',
+    trialEndDate: '2026-12-12',
+    paymentPeriodStart: '2026-12-13',
+    paymentPeriodEnd: '2027-12-12',
+    yearlyPrice: 8500,
+    amountPaid: 0,
+    status: 'Trial',
+  });
+
+  // 4. Customer submits UPI payment for Quarterly -> creates Pending request with authoritative ₹2,625; trialSub stays untouched
+  const pendingReq = createSubscriptionPaymentRequest({
+    uid: 'usr_smart_01',
+    email: 'smartmotors@drona.com',
+    subscription: trialSub,
+    billingCycle: 'Quarterly',
+    upiId: 'dronaev@okaxis',
+    utrReference: 'UTR409812345678',
+    submittedDate: '2026-11-28',
+  });
+  assert.equal(pendingReq.status, 'Pending');
+  assert.equal(pendingReq.amount, 2625);
+  assert.equal(pendingReq.billingCycle, 'Quarterly');
+  assert.equal(trialSub.status, 'Trial');
+  assert.equal(trialSub.amountPaid, 0);
+
+  // 5. Rejecting a request marks Rejected without activating the subscription
+  const rejected = rejectSubscriptionPaymentRequest(
+    pendingReq,
+    'admin@drona.in',
+    'UTR not found in bank statement'
+  );
+  assert.equal(rejected.status, 'Rejected');
+  assert.equal(rejected.reviewedBy, 'admin@drona.in');
+  assert.throws(
+    () => approveSubscriptionPaymentRequest(trialSub, rejected, 'admin@drona.in', '2026-11-28'),
+    /already rejected/i
+  );
+
+  // 6. Approving the Pending request activates the plan ONLY upon Admin approval
+  const { request: approvedReq, subscription: activeSub } = approveSubscriptionPaymentRequest(
+    trialSub,
+    pendingReq,
+    'admin@drona.in',
+    '2026-11-28'
+  );
+  assert.equal(approvedReq.status, 'Approved');
+  assert.equal(approvedReq.reviewedBy, 'admin@drona.in');
+  assert.equal(activeSub.status, 'Active');
+  assert.equal(activeSub.billingCycle, 'Quarterly');
+  assert.equal(activeSub.planAmount, 2625);
+  assert.equal(activeSub.amountPaid, 2625);
+  assert.equal(activeSub.amountDue, 0);
+  assert.equal(activeSub.paymentPeriodStart, '2026-11-28');
+  assert.equal(activeSub.paymentHistory?.length, 1);
+  assert.equal(activeSub.paymentHistory?.[0].reference, 'UTR409812345678');
+
+  // Double-approval is blocked
+  assert.throws(
+    () => approveSubscriptionPaymentRequest(activeSub, approvedReq, 'admin@drona.in', '2026-11-28'),
+    /already approved/i
+  );
+});
+
+

@@ -87,6 +87,33 @@ export interface SubscriptionPaymentRecord {
   recordedBy: string;
 }
 
+export interface AdminUpiConfig {
+  upiId: string;
+  payeeName: string;
+  updatedAt: number;
+  updatedBy?: string;
+}
+
+export type SubscriptionPaymentApprovalStatus = 'Pending' | 'Approved' | 'Rejected';
+
+export interface SubscriptionPaymentRequest {
+  id: string;
+  uid: string;
+  email: string;
+  dealershipName: string;
+  billingCycle: SubscriptionCycle;
+  amount: number;
+  upiId: string;
+  utrReference: string;
+  paymentMethod: string;
+  submittedAt: number;
+  submittedDate: string; // YYYY-MM-DD
+  status: SubscriptionPaymentApprovalStatus;
+  reviewedAt?: number;
+  reviewedBy?: string;
+  rejectionReason?: string;
+}
+
 export interface AccountSubscription {
   dealershipName: string;
   planName: string;
@@ -500,6 +527,8 @@ export interface BusinessDatabaseState {
   notifications: Record<string, NotificationRecord>;
   auditLogs: Record<string, AuditLogRecord>;
   activeSessions?: Record<string, Record<string, ActiveLoginSession>>;
+  adminUpiConfig?: AdminUpiConfig;
+  subscriptionPaymentRequests?: Record<string, SubscriptionPaymentRequest>;
   // Lookup & Idempotency indexes mirroring RTDB architecture
   indexes: {
     chassisToVehicleId: Record<string, string>;
