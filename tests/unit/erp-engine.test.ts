@@ -804,3 +804,65 @@ test('Directly adding Cash and Bank amounts increases balances; Cash/Bank sales 
   balances = getCashAndBankBalances(state);
   assert.equal(balances.bankBalance, 263200); // 275,000 - 11,800
 });
+
+test('Subscription yearly pricing auto-divides Quarterly and Monthly with +₹500 markup and supports customer package switching & payment', async () => {
+  const {
+    buildAccountSubscription,
+    calculateSubscriptionPlans,
+    selectCustomerSubscriptionPlan,
+  } = await import('../../src/services/admin/provisioning');
+
+  // Exact example: ₹8,500/yr -> Quarterly = Math.round(8500/4) + 500 = 2625; Monthly = Math.round(8500/12) + 500 = 1208
+  const split = calculateSubscriptionPlans(8500);
+  assert.equal(split.yearly, 8500);
+  assert.equal(split.quarterly, 2625);
+  assert.equal(split.monthly, 1208);
+
+  // Zero yearly price yields zero across all tiers
+  assert.deepEqual(calculateSubscriptionPlans(0), { yearly: 0, quarterly: 0, monthly: 0 });
+
+  // Building a subscription from yearlyPrice populates all 3 prices and sets cycle fee
+  const sub = buildAccountSubscription({
+    dealershipName: 'Smart Motors',
+    planName: 'EV Dealership Pro',
+    billingCycle: 'Yearly',
+    trialStartDate: '2026-11-28',
+    trialEndDate: '2026-12-12',
+    paymentPeriodStart: '2026-12-13',
+    paymentPeriodEnd: '2027-12-12',
+    yearlyPrice: 8500,
+    amountPaid: 0,
+  });
+  assert.equal(sub.yearlyPrice, 8500);
+  assert.equal(sub.quarterlyPrice, 2625);
+  assert.equal(sub.monthlyPrice, 1208);
+  assert.equal(sub.planAmount, 8500);
+  assert.equal(sub.amountDue, 8500);
+
+  // Customer switches to Quarterly without paying yet
+  const switched = selectCustomerSubscriptionPlan(sub, 'Quarterly', {
+    payNow: false,
+    paymentDate: '2026-11-28',
+  });
+  assert.equal(switched.billingCycle, 'Quarterly');
+  assert.equal(switched.planAmount, 2625);
+  assert.equal(switched.amountDue, 2625);
+
+  // Customer pays and activates Monthly package
+  const paidMonthly = selectCustomerSubscriptionPlan(switched, 'Monthly', {
+    payNow: true,
+    paymentMethod: 'UPI',
+    reference: 'UTR123456',
+    paymentDate: '2026-11-28',
+    recordedBy: 'smartmotors@drona.com',
+  });
+  assert.equal(paidMonthly.billingCycle, 'Monthly');
+  assert.equal(paidMonthly.planAmount, 1208);
+  assert.equal(paidMonthly.amountPaid, 1208);
+  assert.equal(paidMonthly.amountDue, 0);
+  assert.equal(paidMonthly.status, 'Active');
+  assert.equal(paidMonthly.paymentHistory?.length, 1);
+  assert.equal(paidMonthly.paymentHistory?.[0].amount, 1208);
+  assert.equal(paidMonthly.paymentHistory?.[0].reference, 'UTR123456');
+});
+

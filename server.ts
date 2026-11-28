@@ -1,11 +1,13 @@
 import fs from 'node:fs';
+import http from 'node:http';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import express, { type Request, type Response, type NextFunction } from 'express';
 import { createServer as createViteServer } from 'vite';
 import { DEFAULT_BRANCH_ID, ROLE_DEFAULT_PERMISSIONS } from './src/constants';
 import type { BusinessDatabaseState, ModuleKey, UserAccount, UserRole } from './src/types';
-import { createDemoBusinessState, createEmptyBusinessState } from './src/services/database/seed';
+import { createEmptyBusinessState } from './src/services/database/seed';
+import firebaseWebConfig from './src/services/firebase/firebase-web-config.json';
 import {
   addSparePartRecord,
   addVehicleRecord,
@@ -28,15 +30,19 @@ import {
   buildAccountSubscription,
   evaluateLoginAllowance,
   sanitizeMaxLogins,
+  selectCustomerSubscriptionPlan,
 } from './src/services/admin/provisioning';
 import { generateId, todayISO } from './src/utils/format';
 
 const PORT = 3000;
 // Ephemeral in-memory signing key (no SESSION_SECRET env var required)
 const EPHEMERAL_SIGNING_KEY = crypto.randomBytes(32).toString('hex');
+const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'admin@drona.in').trim().toLowerCase();
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'admin123';
+const FIREBASE_API_KEY = process.env.VITE_FIREBASE_API_KEY || firebaseWebConfig.apiKey || '';
 
 // Trusted server-side state mirroring Firebase Realtime Database path /businesses/{businessId}
-let dbState: BusinessDatabaseState = createEmptyBusinessState('admin@drona.in');
+let dbState: BusinessDatabaseState = createEmptyBusinessState(ADMIN_EMAIL);
 
 // Server-side scrypt password store (never exposed to clients)
 interface StoredCredential {
@@ -114,23 +120,29 @@ function listActiveSessionsForUid(uid: string) {
 
 function seedDefaultCredentials(): void {
   loadLocalState();
-  const defaultPass = 'admin123';
-  for (const user of Object.values(dbState.users)) {
-    if (!credentialsByEmail.has(user.email.toLowerCase())) {
-      const { salt, hash } = hashPassword(defaultPass);
-      credentialsByEmail.set(user.email.toLowerCase(), { uid: user.uid, salt, hash });
-    }
+  // Clear stale local sessions on server restart so dead tabs never lock out accounts
+  activeSessions.clear();
+  dbState.activeSessions = {};
+
+  const existingAdmin = Object.values(dbState.users).find(
+    (u) => u.email.toLowerCase() === ADMIN_EMAIL
+  );
+  const adminUid = existingAdmin?.uid || 'usr_owner_01';
+  if (!existingAdmin) {
+    const emptyBase = createEmptyBusinessState(ADMIN_EMAIL);
+    dbState.users[adminUid] = { ...emptyBase.users['usr_owner_01'], uid: adminUid, email: ADMIN_EMAIL };
   }
-  const adminUid =
-    Object.values(dbState.users).find((u) => u.email.toLowerCase() === 'admin@drona.in')?.uid ||
-    'usr_owner_01';
-  const { salt, hash } = hashPassword('admin123');
-  credentialsByEmail.set('admin@drona.in', { uid: adminUid, salt, hash });
+  const { salt, hash } = hashPassword(ADMIN_PASSWORD);
+  credentialsByEmail.set(ADMIN_EMAIL, { uid: adminUid, salt, hash });
   saveLocalState();
 }
 seedDefaultCredentials();
 
-function issueToken(uid: string, deviceLabel = 'Web Browser'): { token: string; sessionId: string } {
+function issueToken(
+  uid: string,
+  deviceLabel = 'Web Browser',
+  options?: { skipActiveSessionSlot?: boolean }
+): { token: string; sessionId: string } {
   const sessionId = generateId('sess');
   const nonce = crypto.randomBytes(24).toString('hex');
   const sig = crypto
@@ -140,15 +152,39 @@ function issueToken(uid: string, deviceLabel = 'Web Browser'): { token: string; 
   const token = `${uid}.${sessionId}.${nonce}.${sig}`;
   const now = Date.now();
   activeSessions.set(token, { sessionId, uid, deviceLabel, issuedAt: now });
-  const bucket = ensureActiveSessionsBucket(uid);
-  bucket[sessionId] = {
-    sessionId,
-    uid,
-    deviceLabel,
-    createdAt: now,
-    lastSeenAt: now,
-  };
+  if (!options?.skipActiveSessionSlot) {
+    const bucket = ensureActiveSessionsBucket(uid);
+    bucket[sessionId] = {
+      sessionId,
+      uid,
+      deviceLabel,
+      createdAt: now,
+      lastSeenAt: now,
+    };
+  }
   return { token, sessionId };
+}
+
+function findAccountByUidOrEmail(uid: string, email?: string): UserAccount | undefined {
+  if (uid && dbState.users[uid]) return dbState.users[uid];
+  const normalized = String(email || '').trim().toLowerCase();
+  if (normalized) {
+    return Object.values(dbState.users).find((u) => u.email.toLowerCase() === normalized);
+  }
+  return undefined;
+}
+
+function sanitizeStateForUser(
+  state: BusinessDatabaseState,
+  viewer?: UserAccount
+): BusinessDatabaseState {
+  if (viewer?.isPlatformAdmin) return state;
+  const safeUsers: Record<string, UserAccount> = {};
+  for (const [k, u] of Object.entries(state.users || {})) {
+    const { issuedPassword: _hidden, ...rest } = u;
+    safeUsers[k] = rest;
+  }
+  return { ...state, users: safeUsers };
 }
 
 function revokeAllSessionsForUid(uid: string): number {
@@ -197,7 +233,51 @@ interface AuthedRequest extends Request {
   sessionId?: string;
 }
 
-function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
+const verifiedFirebaseTokens = new Map<
+  string,
+  { uid: string; email: string; name?: string; expiresAt: number }
+>();
+
+async function verifyFirebaseIdToken(
+  idToken: string
+): Promise<{ uid: string; email: string; name?: string } | null> {
+  if (!FIREBASE_API_KEY) return null;
+  const tokenKey = crypto.createHash('sha256').update(idToken).digest('hex');
+  const cached = verifiedFirebaseTokens.get(tokenKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return { uid: cached.uid, email: cached.email, name: cached.name };
+  }
+  try {
+    const resp = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(FIREBASE_API_KEY)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken }),
+      }
+    );
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as {
+      users?: Array<{ localId?: string; email?: string; displayName?: string }>;
+    };
+    const fbUser = data.users?.[0];
+    if (!fbUser?.localId) return null;
+    const result = {
+      uid: String(fbUser.localId),
+      email: String(fbUser.email || '').toLowerCase(),
+      name: fbUser.displayName ? String(fbUser.displayName) : undefined,
+    };
+    verifiedFirebaseTokens.set(tokenKey, {
+      ...result,
+      expiresAt: Date.now() + 5 * 60_000,
+    });
+    return result;
+  } catch {
+    return null;
+  }
+}
+
+async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): Promise<void> {
   const header = req.headers.authorization || '';
   const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
 
@@ -222,58 +302,45 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): voi
     return;
   }
 
-  // 2. Firebase ID Token (JWT) lookup
+  // 2. Cryptographically verified Firebase ID Token lookup
   if (token && token.startsWith('eyJ') && token.includes('.')) {
-    try {
-      const parts = token.split('.');
-      if (parts.length === 3) {
-        const payload = JSON.parse(Buffer.from(parts[1], 'base64').toString('utf-8'));
-        if (
-          payload &&
-          (payload.aud === 'evdealership-87f07' ||
-            (payload.iss && payload.iss.includes('securetoken.google.com/evdealership-87f07')))
-        ) {
-          const uid = String(payload.user_id || payload.sub || '');
-          const email = String(payload.email || '').toLowerCase();
-          let user =
-            dbState.users[uid] ||
-            Object.values(dbState.users).find((u) => u.email.toLowerCase() === email);
+    const verified = await verifyFirebaseIdToken(token);
+    if (verified) {
+      const { uid, email, name } = verified;
+      let user =
+        dbState.users[uid] ||
+        Object.values(dbState.users).find((u) => u.email.toLowerCase() === email);
 
-          if (!user && uid) {
-            const isPlatformAdmin = email === 'admin@drona.in' || !Object.keys(dbState.users).length;
-            const now = Date.now();
-            user = {
-              uid,
-              businessId: dbState.profile.id,
-              branchId: DEFAULT_BRANCH_ID,
-              name: payload.name || (email === 'admin@drona.in' ? 'Platform Admin' : 'Dealership Owner'),
-              email: email || 'admin@drona.in',
-              role: 'owner',
-              permissions: { ...ROLE_DEFAULT_PERMISSIONS['owner'] },
-              status: 'active',
-              isPlatformAdmin,
-              maxConcurrentLogins: 10,
-              createdAt: now,
-              updatedAt: now,
-            };
-            dbState.users[uid] = user;
-            saveLocalState();
-          }
-
-          if (user) {
-            if (user.status !== 'active' || user.subscription?.status === 'Suspended') {
-              res.status(403).json({ error: 'Account is inactive or suspended. Contact the administrator.' });
-              return;
-            }
-            req.user = user;
-            req.sessionId = `fb_${uid}`;
-            next();
-            return;
-          }
-        }
+      if (!user && email === ADMIN_EMAIL) {
+        const now = Date.now();
+        user = {
+          uid,
+          businessId: dbState.profile.id,
+          branchId: DEFAULT_BRANCH_ID,
+          name: name || 'Admin',
+          email,
+          role: 'owner',
+          permissions: { ...ROLE_DEFAULT_PERMISSIONS['owner'] },
+          status: 'active',
+          isPlatformAdmin: true,
+          maxConcurrentLogins: 5,
+          createdAt: now,
+          updatedAt: now,
+        };
+        dbState.users[uid] = user;
+        saveLocalState();
       }
-    } catch (e) {
-      console.warn('Firebase JWT verification error:', e);
+
+      if (user) {
+        if (user.status !== 'active' || user.subscription?.status === 'Suspended') {
+          res.status(403).json({ error: 'Account is inactive or suspended. Contact the administrator.' });
+          return;
+        }
+        req.user = user;
+        req.sessionId = `fb_${uid}`;
+        next();
+        return;
+      }
     }
   }
 
@@ -300,6 +367,14 @@ function requirePermission(moduleKey: ModuleKey) {
 function requireOwner(req: AuthedRequest, res: Response, next: NextFunction): void {
   if (!req.user || (req.user.role !== 'owner' && !req.user.isPlatformAdmin)) {
     res.status(403).json({ error: 'Administrator or Owner privilege required for this operation.' });
+    return;
+  }
+  next();
+}
+
+function requirePlatformAdmin(req: AuthedRequest, res: Response, next: NextFunction): void {
+  if (!req.user || !req.user.isPlatformAdmin) {
+    res.status(403).json({ error: 'Platform Administrator privilege required for this operation.' });
     return;
   }
   next();
@@ -360,39 +435,22 @@ async function startServer() {
     res.json({ token, sessionId, user });
   });
 
-  // Sandbox quick sign-in for previewing role permissions without Firebase credentials
-  app.post('/api/auth/demo-login', (req, res) => {
-    const requestedRole = String(req.body?.role || 'owner') as UserRole;
-    const match =
-      Object.values(dbState.users).find((u) => u.email.toLowerCase() === 'admin@drona.in') ||
-      Object.values(dbState.users)[0];
-    if (!match) {
-      res.status(404).json({ error: 'No active sandbox account found for that role.' });
+  // Verify initial admin bootstrap credentials on server so client never embeds passwords
+  app.post('/api/auth/verify-admin-bootstrap', (req, res) => {
+    const ip = req.ip || 'local';
+    if (!checkRateLimit(`admin-bootstrap:${ip}`, 20, 60_000)) {
+      res.status(429).json({ error: 'Too many attempts. Please wait a minute.' });
       return;
     }
-
-    // For sandbox quick preview buttons, if slots are full from an older preview tab, keep limit honored unless clearOldest is requested
-    const existing = listActiveSessionsForUid(match.uid);
-    const allowance = evaluateLoginAllowance({ user: match, activeSessions: existing });
-    if (!allowance.allowed) {
-      // Allow owner sandbox preview to recycle oldest stale demo session cleanly so preview never locks out
-      if (req.body?.recycleStaleDemo !== false && existing.length > 0) {
-        const oldest = [...existing].sort((a, b) => a.createdAt - b.createdAt)[0];
-        for (const [tok, sess] of activeSessions.entries()) {
-          if (sess.sessionId === oldest.sessionId) activeSessions.delete(tok);
-        }
-        if (dbState.activeSessions?.[match.uid]) {
-          delete dbState.activeSessions[match.uid][oldest.sessionId];
-        }
-      } else {
-        res.status(403).json({ error: allowance.reason });
-        return;
-      }
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const password = String(req.body?.password || '');
+    if (email !== ADMIN_EMAIL) {
+      res.json({ allowed: false });
+      return;
     }
-
-    match.lastLoginAt = Date.now();
-    const { token, sessionId } = issueToken(match.uid, parseDeviceLabel(req));
-    res.json({ token, sessionId, user: match });
+    const cred = credentialsByEmail.get(ADMIN_EMAIL);
+    const allowed = Boolean(cred && verifyPassword(password, cred.salt, cred.hash));
+    res.json({ allowed });
   });
 
   app.post('/api/auth/forgot-password', (req, res) => {
@@ -422,7 +480,7 @@ async function startServer() {
 
   // --- PROTECTED ERP ROUTES ---
   app.get('/api/state', requireAuth, (req: AuthedRequest, res) => {
-    res.json(dbState);
+    res.json(sanitizeStateForUser(dbState, req.user));
   });
 
   // Vehicles (EV Inventory)
@@ -879,13 +937,13 @@ async function startServer() {
   });
 
   // --- ADMIN ACCOUNT PROVISIONING, SUBSCRIPTION DATES, BILLING & LOGIN LIMITS ---
-  app.post('/api/admin/accounts', requireAuth, requireOwner, async (req: AuthedRequest, res) => {
+  app.post('/api/admin/accounts', requireAuth, requirePlatformAdmin, async (req: AuthedRequest, res) => {
     try {
       const account = await withBusinessLock(() => {
         const email = String(req.body?.email || '').trim().toLowerCase();
         const name = String(req.body?.name || '').trim();
         const password = String(req.body?.password || '');
-        const role = (String(req.body?.role || 'owner') as UserRole);
+        const role = String(req.body?.role || 'owner') as UserRole;
         const dealershipName = String(req.body?.dealershipName || '').trim();
         const maxConcurrentLogins = sanitizeMaxLogins(req.body?.maxConcurrentLogins ?? 2);
 
@@ -902,6 +960,18 @@ async function startServer() {
           trialEndDate: String(req.body?.trialEndDate || todayISO()),
           paymentPeriodStart: String(req.body?.paymentPeriodStart || todayISO()),
           paymentPeriodEnd: String(req.body?.paymentPeriodEnd || todayISO()),
+          yearlyPrice:
+            req.body?.yearlyPrice !== undefined && req.body?.yearlyPrice !== ''
+              ? Number(req.body.yearlyPrice)
+              : undefined,
+          quarterlyPrice:
+            req.body?.quarterlyPrice !== undefined && req.body?.quarterlyPrice !== ''
+              ? Number(req.body.quarterlyPrice)
+              : undefined,
+          monthlyPrice:
+            req.body?.monthlyPrice !== undefined && req.body?.monthlyPrice !== ''
+              ? Number(req.body.monthlyPrice)
+              : undefined,
           planAmount: Number(req.body?.planAmount ?? 0),
           amountPaid: Number(req.body?.amountPaid ?? 0),
           amountDue:
@@ -915,7 +985,7 @@ async function startServer() {
         const existingUid =
           credentialsByEmail.get(email)?.uid ||
           Object.values(dbState.users).find((u) => u.email.toLowerCase() === email)?.uid;
-        const uid = req.body?.uid ? String(req.body.uid) : (existingUid || generateId('usr'));
+        const uid = req.body?.uid ? String(req.body.uid) : existingUid || generateId('usr');
         const now = Date.now();
         const newAccount: UserAccount = {
           uid,
@@ -928,6 +998,7 @@ async function startServer() {
           permissions: { ...ROLE_DEFAULT_PERMISSIONS[role] },
           status: subscription.status === 'Suspended' ? 'inactive' : 'active',
           maxConcurrentLogins,
+          issuedPassword: password,
           subscription,
           createdAt: now,
           updatedAt: now,
@@ -953,20 +1024,56 @@ async function startServer() {
     }
   });
 
-  app.patch('/api/admin/accounts/:uid', requireAuth, requireOwner, async (req: AuthedRequest, res) => {
+  app.patch('/api/admin/accounts/:uid', requireAuth, requirePlatformAdmin, async (req: AuthedRequest, res) => {
     try {
       const updated = await withBusinessLock(() => {
-        const target = dbState.users[String(req.params.uid)];
+        const paramUid = String(req.params.uid);
+        const bodyEmail = String(req.body?.email || '').trim().toLowerCase();
+        let target = findAccountByUidOrEmail(paramUid, bodyEmail);
+
+        // If the account existed in Firebase RTDB but not yet in local server mirror, sync it in cleanly
+        if (!target && bodyEmail.includes('@')) {
+          const now = Date.now();
+          const role = (String(req.body?.role || 'owner') as UserRole);
+          target = {
+            uid: paramUid,
+            businessId: dbState.profile.id,
+            branchId: DEFAULT_BRANCH_ID,
+            name: String(req.body?.name || bodyEmail.split('@')[0]).trim(),
+            email: bodyEmail,
+            mobile: req.body?.mobile ? String(req.body.mobile).trim() : undefined,
+            role,
+            permissions: { ...ROLE_DEFAULT_PERMISSIONS[role] },
+            status: 'active',
+            maxConcurrentLogins: sanitizeMaxLogins(req.body?.maxConcurrentLogins ?? 2),
+            createdAt: now,
+            updatedAt: now,
+          };
+          dbState.users[paramUid] = target;
+        }
+
         if (!target) throw new Error('Account not found.');
 
         if (req.body?.name) target.name = String(req.body.name).trim();
-        if (req.body?.mobile !== undefined) target.mobile = String(req.body.mobile || '').trim() || undefined;
+        if (req.body?.mobile !== undefined) {
+          target.mobile = String(req.body.mobile || '').trim() || undefined;
+        }
         if (req.body?.maxConcurrentLogins !== undefined) {
           target.maxConcurrentLogins = sanitizeMaxLogins(req.body.maxConcurrentLogins);
         }
         if (req.body?.status && target.uid !== req.user?.uid) {
           target.status = req.body.status === 'inactive' ? 'inactive' : 'active';
           if (target.status === 'inactive') revokeAllSessionsForUid(target.uid);
+        }
+
+        const nextPassword = String(req.body?.password || '').trim();
+        if (nextPassword) {
+          if (nextPassword.length < 6) {
+            throw new Error('Password must be at least 6 characters.');
+          }
+          const { salt, hash } = hashPassword(nextPassword);
+          credentialsByEmail.set(target.email.toLowerCase(), { uid: target.uid, salt, hash });
+          target.issuedPassword = nextPassword;
         }
 
         if (req.body?.subscription) {
@@ -989,6 +1096,18 @@ async function startServer() {
             paymentPeriodEnd: String(
               s.paymentPeriodEnd ?? target.subscription?.paymentPeriodEnd ?? todayISO()
             ),
+            yearlyPrice:
+              s.yearlyPrice !== undefined && s.yearlyPrice !== ''
+                ? Number(s.yearlyPrice)
+                : target.subscription?.yearlyPrice,
+            quarterlyPrice:
+              s.quarterlyPrice !== undefined && s.quarterlyPrice !== ''
+                ? Number(s.quarterlyPrice)
+                : undefined,
+            monthlyPrice:
+              s.monthlyPrice !== undefined && s.monthlyPrice !== ''
+                ? Number(s.monthlyPrice)
+                : undefined,
             planAmount: Number(s.planAmount ?? target.subscription?.planAmount ?? 0),
             amountPaid: Number(s.amountPaid ?? target.subscription?.amountPaid ?? 0),
             amountDue:
@@ -997,6 +1116,7 @@ async function startServer() {
                 : undefined,
             status: s.status,
             lastPaymentDate: target.subscription?.lastPaymentDate,
+            paymentHistory: target.subscription?.paymentHistory,
             notes: s.notes !== undefined ? String(s.notes) : target.subscription?.notes,
           });
           if (target.subscription.status === 'Suspended' && target.uid !== req.user?.uid) {
@@ -1024,18 +1144,22 @@ async function startServer() {
   app.post(
     '/api/admin/accounts/:uid/payment',
     requireAuth,
-    requireOwner,
+    requirePlatformAdmin,
     async (req: AuthedRequest, res) => {
       try {
         const updated = await withBusinessLock(() => {
-          const target = dbState.users[String(req.params.uid)];
+          const target = findAccountByUidOrEmail(String(req.params.uid), req.body?.email);
           if (!target) throw new Error('Account not found.');
           if (!target.subscription) {
             throw new Error('This account does not have a subscription schedule configured yet.');
           }
           const amount = Number(req.body?.amount ?? 0);
           const paymentDate = String(req.body?.paymentDate || todayISO());
-          target.subscription = applySubscriptionPayment(target.subscription, amount, paymentDate);
+          target.subscription = applySubscriptionPayment(target.subscription, amount, paymentDate, {
+            method: req.body?.method ? String(req.body.method) : 'Admin Recorded',
+            reference: req.body?.reference ? String(req.body.reference) : undefined,
+            recordedBy: req.user?.email || 'Admin',
+          });
           if (target.status === 'inactive' && target.subscription.status !== 'Suspended') {
             target.status = 'active';
           }
@@ -1059,11 +1183,11 @@ async function startServer() {
   app.post(
     '/api/admin/accounts/:uid/revoke-sessions',
     requireAuth,
-    requireOwner,
+    requirePlatformAdmin,
     async (req: AuthedRequest, res) => {
       try {
         const revokedCount = await withBusinessLock(() => {
-          const target = dbState.users[String(req.params.uid)];
+          const target = findAccountByUidOrEmail(String(req.params.uid), req.body?.email);
           if (!target) throw new Error('Account not found.');
           const count = revokeAllSessionsForUid(target.uid);
           appendAuditLog(dbState, req.user!, {
@@ -1082,6 +1206,108 @@ async function startServer() {
     }
   );
 
+  // Admin-only impersonation: lets Platform Admin inspect/operate any customer account cleanly
+  app.post(
+    '/api/admin/accounts/:uid/impersonate',
+    requireAuth,
+    requirePlatformAdmin,
+    async (req: AuthedRequest, res) => {
+      try {
+        const result = await withBusinessLock(() => {
+          const paramUid = String(req.params.uid);
+          const bodyEmail = String(req.body?.email || '').trim().toLowerCase();
+          let target = findAccountByUidOrEmail(paramUid, bodyEmail);
+
+          if (!target && req.body?.account && bodyEmail.includes('@')) {
+            const incoming = req.body.account as Partial<UserAccount>;
+            const role = (incoming.role || 'owner') as UserRole;
+            const now = Date.now();
+            target = {
+              uid: paramUid,
+              businessId: dbState.profile.id,
+              branchId: DEFAULT_BRANCH_ID,
+              name: String(incoming.name || bodyEmail.split('@')[0]),
+              email: bodyEmail,
+              mobile: incoming.mobile,
+              role,
+              permissions: { ...ROLE_DEFAULT_PERMISSIONS[role] },
+              status: incoming.status === 'inactive' ? 'inactive' : 'active',
+              maxConcurrentLogins: sanitizeMaxLogins(incoming.maxConcurrentLogins ?? 2),
+              subscription: incoming.subscription,
+              isPlatformAdmin: false,
+              createdAt: incoming.createdAt || now,
+              updatedAt: now,
+            };
+            dbState.users[paramUid] = target;
+          }
+
+          if (!target) throw new Error('Customer account not found.');
+          const { token, sessionId } = issueToken(target.uid, 'Admin Impersonation', {
+            skipActiveSessionSlot: true,
+          });
+
+          appendAuditLog(dbState, req.user!, {
+            action: 'ADMIN_IMPERSONATED_ACCOUNT',
+            entityType: 'account',
+            entityId: target.uid,
+            summary: `Platform Admin signed into customer view for ${target.email}`,
+            branchId: DEFAULT_BRANCH_ID,
+          });
+
+          const { issuedPassword: _hidden, ...safeTarget } = target;
+          return { token, sessionId, user: safeTarget };
+        });
+        res.json(result);
+      } catch (err) {
+        res.status(400).json({ error: (err as Error).message });
+      }
+    }
+  );
+
+  // Customer-side subscription package selection & payment (Monthly / Quarterly / Yearly)
+  app.post('/api/subscription/select-plan', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const updatedUser = await withBusinessLock(() => {
+        const target = findAccountByUidOrEmail(req.user!.uid, req.user!.email);
+        if (!target) throw new Error('Account not found.');
+        if (!target.subscription) {
+          throw new Error('No subscription schedule is assigned to this account yet.');
+        }
+
+        const cycle = req.body?.billingCycle as 'Monthly' | 'Quarterly' | 'Yearly';
+        if (cycle !== 'Monthly' && cycle !== 'Quarterly' && cycle !== 'Yearly') {
+          throw new Error('Please select Monthly, Quarterly, or Yearly billing cycle.');
+        }
+
+        const payNow = Boolean(req.body?.payNow);
+        target.subscription = selectCustomerSubscriptionPlan(target.subscription, cycle, {
+          payNow,
+          paymentMethod: req.body?.paymentMethod ? String(req.body.paymentMethod) : 'UPI',
+          reference: req.body?.reference ? String(req.body.reference) : undefined,
+          paymentDate: req.body?.paymentDate ? String(req.body.paymentDate) : todayISO(),
+          recordedBy: target.email,
+        });
+        target.updatedAt = Date.now();
+
+        appendAuditLog(dbState, req.user!, {
+          action: payNow ? 'CUSTOMER_SUBSCRIPTION_PAID' : 'CUSTOMER_PLAN_SELECTED',
+          entityType: 'account',
+          entityId: target.uid,
+          summary: payNow
+            ? `${target.email} paid ₹${target.subscription.planAmount} for ${cycle} plan`
+            : `${target.email} switched subscription package to ${cycle} (₹${target.subscription.planAmount})`,
+          branchId: DEFAULT_BRANCH_ID,
+        });
+
+        const { issuedPassword: _hidden, ...safeUser } = target;
+        return safeUser;
+      });
+      res.json({ user: updatedUser, state: sanitizeStateForUser(dbState, req.user) });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
   app.post('/api/notifications/read-all', requireAuth, (_req, res) => {
     for (const n of Object.values(dbState.notifications)) {
       n.read = true;
@@ -1089,20 +1315,15 @@ async function startServer() {
     res.json({ state: dbState });
   });
 
-  // Switch between Zero-Balance Production Start vs Preview Demo Sandbox (Owner only)
-  app.post('/api/admin/reset-workspace', requireAuth, requireOwner, async (req: AuthedRequest, res) => {
-    const mode = req.body?.mode === 'clean' ? 'clean' : 'demo';
-    await withBusinessLock(() => {
-      dbState = createEmptyBusinessState('admin@drona.in');
-      seedDefaultCredentials();
-    });
-    res.json({ state: dbState });
-  });
+  const httpServer = http.createServer(app);
 
   // Vite dev middleware or static production build
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -1114,8 +1335,8 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`VoltEdge EV Dealership ERP running at http://localhost:${PORT}`);
+  httpServer.listen(PORT, '0.0.0.0', () => {
+    console.log(`Drona EV Dealership ERP running at http://localhost:${PORT}`);
   });
 }
 

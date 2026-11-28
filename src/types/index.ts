@@ -77,6 +77,16 @@ export type SubscriptionCycle = 'Monthly' | 'Quarterly' | 'Yearly';
 
 export type SubscriptionStatus = 'Trial' | 'Active' | 'Payment Due' | 'Suspended' | 'Expired';
 
+export interface SubscriptionPaymentRecord {
+  id: string;
+  date: string; // YYYY-MM-DD
+  amount: number;
+  billingCycle: SubscriptionCycle;
+  method: string;
+  reference?: string;
+  recordedBy: string;
+}
+
 export interface AccountSubscription {
   dealershipName: string;
   planName: string;
@@ -85,11 +95,15 @@ export interface AccountSubscription {
   trialEndDate: string; // YYYY-MM-DD
   paymentPeriodStart: string; // YYYY-MM-DD
   paymentPeriodEnd: string; // YYYY-MM-DD
+  yearlyPrice?: number;
+  quarterlyPrice?: number;
+  monthlyPrice?: number;
   planAmount: number;
   amountPaid: number;
   amountDue: number;
   status: SubscriptionStatus;
   lastPaymentDate?: string;
+  paymentHistory?: SubscriptionPaymentRecord[];
   notes?: string;
 }
 
@@ -112,6 +126,7 @@ export interface UserAccount {
   permissions: Record<ModuleKey, boolean>;
   status: 'active' | 'inactive';
   maxConcurrentLogins: number;
+  issuedPassword?: string;
   subscription?: AccountSubscription;
   isPlatformAdmin?: boolean;
   createdAt: number;

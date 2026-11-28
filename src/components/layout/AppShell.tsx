@@ -18,6 +18,8 @@ import {
   Zap,
   Building2,
   ShieldCheck,
+  CreditCard,
+  ArrowLeft,
 } from 'lucide-react';
 import { useErp } from '../../contexts/ErpContext';
 import { erpClient } from '../../services/database/client';
@@ -45,7 +47,15 @@ const NAV_ITEMS: NavItem[] = [
 ];
 
 export function AppShell() {
-  const { user, state, logout, hasPermission, setStateDirectly } = useErp();
+  const {
+    user,
+    state,
+    logout,
+    impersonatingFromAdmin,
+    returnToAdmin,
+    hasPermission,
+    setStateDirectly,
+  } = useErp();
   const location = useLocation();
   const navigate = useNavigate();
 
@@ -165,7 +175,18 @@ export function AppShell() {
               <p className="text-[11px] text-[#737373] truncate">{ROLE_LABELS[user.role]}</p>
             </div>
           )}
-          {(user?.role === 'owner' || user?.isPlatformAdmin) && (
+          {user?.subscription && (
+            <button
+              type="button"
+              onClick={() => navigate('/settings?tab=subscription')}
+              title={collapsed ? 'My Plan & Billing' : undefined}
+              className="w-full flex items-center gap-3 px-3 py-2 rounded-lg text-sm font-medium text-[#525252] hover:bg-[#FFF7ED] hover:text-[#C2410C] transition-colors cursor-pointer"
+            >
+              <CreditCard className="h-4 w-4 shrink-0 text-[#F57C00]" />
+              {!collapsed && <span className="truncate">My Plan &amp; Billing</span>}
+            </button>
+          )}
+          {user?.isPlatformAdmin && (
             <button
               type="button"
               onClick={() => navigate('/admin')}
@@ -238,7 +259,20 @@ export function AppShell() {
               })}
             </nav>
             <div className="p-3 border-t border-[#E5E7EB] space-y-1">
-              {(user?.role === 'owner' || user?.isPlatformAdmin) && (
+              {user?.subscription && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileOpen(false);
+                    navigate('/settings?tab=subscription');
+                  }}
+                  className="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium text-[#171717] hover:bg-[#FFF7ED] hover:text-[#C2410C]"
+                >
+                  <CreditCard className="h-4 w-4 text-[#F57C00]" />
+                  <span>My Plan &amp; Billing</span>
+                </button>
+              )}
+              {user?.isPlatformAdmin && (
                 <button
                   type="button"
                   onClick={() => {
@@ -269,6 +303,24 @@ export function AppShell() {
 
       {/* Main Content Area */}
       <div className="flex-1 flex flex-col min-w-0">
+        {impersonatingFromAdmin && user && (
+          <div className="bg-[#171717] text-white px-4 lg:px-8 py-2 flex flex-wrap items-center justify-between gap-2 text-xs no-print">
+            <div className="flex items-center gap-2 min-w-0">
+              <ShieldCheck className="h-4 w-4 text-[#F57C00] shrink-0" />
+              <span className="truncate">
+                Admin Customer View: <strong>{user.subscription?.dealershipName || user.name}</strong> ({user.email})
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => returnToAdmin().then(() => navigate('/admin'))}
+              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md bg-[#F57C00] hover:bg-[#EA580C] text-white font-semibold cursor-pointer shrink-0"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              <span>Return to Admin Console</span>
+            </button>
+          </div>
+        )}
         {/* Top Bar */}
         <header className="h-16 bg-white border-b border-[#E5E7EB] px-4 lg:px-8 flex items-center justify-between gap-4 sticky top-0 z-30 no-print">
           <div className="flex items-center gap-3 min-w-0">
@@ -376,7 +428,19 @@ export function AppShell() {
                       {ROLE_LABELS[user.role]}
                     </p>
                   </div>
-                  {(user.role === 'owner' || user.isPlatformAdmin) && (
+                  {user.subscription && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProfileOpen(false);
+                        navigate('/settings?tab=subscription');
+                      }}
+                      className="w-full text-left px-4 py-2 text-xs text-[#171717] hover:bg-[#F8FAFC] cursor-pointer"
+                    >
+                      My Subscription &amp; Plans
+                    </button>
+                  )}
+                  {user.isPlatformAdmin && (
                     <button
                       type="button"
                       onClick={() => {

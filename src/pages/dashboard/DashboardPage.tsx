@@ -18,10 +18,13 @@ import {
   ArrowRight,
   Building2,
   Users,
+  Calendar,
+  CreditCard,
 } from 'lucide-react';
 import { useErp } from '../../contexts/ErpContext';
 import { getCashAndBankBalances, getInvestmentSummary } from '../../services/accounting/engine';
 import { getStockValuation } from '../../services/inventory/engine';
+import { resolveSubscriptionPlanPrices } from '../../services/admin/provisioning';
 import { Button, Card, SegmentedTabs } from '../../components/ui/primitives';
 import { formatDateIN, formatINR, round2, todayISO } from '../../utils/format';
 
@@ -30,7 +33,12 @@ export function DashboardPage() {
   const navigate = useNavigate();
   const [trendMode, setTrendMode] = useState<'daily' | 'monthly'>('daily');
 
-  const isAdmin = Boolean(user && (user.role === 'owner' || user.isPlatformAdmin));
+  const isAdmin = Boolean(user && user.isPlatformAdmin);
+  const customerSub = !isAdmin ? user?.subscription : undefined;
+  const customerPlanPrices = useMemo(
+    () => resolveSubscriptionPlanPrices(customerSub),
+    [customerSub]
+  );
 
   const adminAccounts = useMemo(() => {
     if (!state) return [];
@@ -325,6 +333,104 @@ export function DashboardPage() {
           )}
         </div>
       </div>
+
+      {/* Customer-Side Trial Dates, Payment Period & Subscription Packages Card */}
+      {customerSub && (
+        <Card className="p-5 border-l-4 border-l-[#F57C00]">
+          <div className="flex flex-wrap items-start justify-between gap-4 pb-4 border-b border-[#E5E7EB]">
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="font-display text-base font-semibold text-[#171717]">
+                  {customerSub.dealershipName} — {customerSub.planName}
+                </h3>
+                <span
+                  className={`text-xs font-semibold ${
+                    customerSub.status === 'Active'
+                      ? 'text-[#16A34A]'
+                      : customerSub.status === 'Trial'
+                      ? 'text-[#F57C00]'
+                      : customerSub.status === 'Payment Due'
+                      ? 'text-[#D97706]'
+                      : 'text-[#DC2626]'
+                  }`}
+                >
+                  · {customerSub.status}
+                </span>
+              </div>
+              <p className="text-xs text-[#737373] mt-0.5">
+                Current Cycle: <strong className="text-[#171717]">{customerSub.billingCycle}</strong>{' '}
+                · Allowed Logins: <strong className="text-[#171717]">{user?.maxConcurrentLogins || 2}</strong>
+              </p>
+            </div>
+            <Button
+              size="sm"
+              onClick={() => navigate('/settings?tab=subscription')}
+            >
+              <CreditCard className="h-3.5 w-3.5" />
+              <span>View Plans &amp; Pay</span>
+              <ArrowRight className="h-3.5 w-3.5" />
+            </Button>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 pt-4 text-xs">
+            <div className="p-3 rounded-lg bg-[#F8FAFC] border border-[#E5E7EB]">
+              <p className="text-[11px] font-medium text-[#737373] inline-flex items-center gap-1">
+                <Calendar className="h-3 w-3 text-[#F57C00]" />
+                <span>Trial Dates</span>
+              </p>
+              <p className="mt-1 font-semibold text-[#171717] num-cell">
+                {formatDateIN(customerSub.trialStartDate)} – {formatDateIN(customerSub.trialEndDate)}
+              </p>
+            </div>
+            <div className="p-3 rounded-lg bg-[#F8FAFC] border border-[#E5E7EB]">
+              <p className="text-[11px] font-medium text-[#737373] inline-flex items-center gap-1">
+                <Calendar className="h-3 w-3 text-[#F57C00]" />
+                <span>Payment Period</span>
+              </p>
+              <p className="mt-1 font-semibold text-[#171717] num-cell">
+                {formatDateIN(customerSub.paymentPeriodStart)} –{' '}
+                {formatDateIN(customerSub.paymentPeriodEnd)}
+              </p>
+            </div>
+            <div className="p-3 rounded-lg bg-[#F8FAFC] border border-[#E5E7EB]">
+              <p className="text-[11px] font-medium text-[#737373]">Plan Fee / Paid</p>
+              <p className="mt-1 font-semibold text-[#171717] num-cell">
+                {formatINR(customerSub.planAmount)}{' '}
+                <span className="font-normal text-[#16A34A]">
+                  (Paid {formatINR(customerSub.amountPaid)})
+                </span>
+              </p>
+            </div>
+            <div className="p-3 rounded-lg bg-[#F8FAFC] border border-[#E5E7EB]">
+              <p className="text-[11px] font-medium text-[#737373]">Amount Due</p>
+              <p
+                className={`mt-1 text-sm font-semibold num-cell ${
+                  customerSub.amountDue > 0 ? 'text-[#D97706]' : 'text-[#16A34A]'
+                }`}
+              >
+                {customerSub.amountDue > 0 ? formatINR(customerSub.amountDue) : 'Paid Full'}
+              </p>
+            </div>
+          </div>
+
+          {customerPlanPrices.yearly > 0 && (
+            <div className="mt-3 pt-3 border-t border-[#F1F5F9] flex flex-wrap items-center justify-between gap-2 text-xs num-cell">
+              <span className="text-[#737373]">Available Subscription Packages:</span>
+              <div className="flex flex-wrap items-center gap-4 text-[#171717]">
+                <span>
+                  Monthly: <strong>{formatINR(customerPlanPrices.monthly)}</strong>
+                </span>
+                <span>
+                  Quarterly: <strong>{formatINR(customerPlanPrices.quarterly)}</strong>
+                </span>
+                <span>
+                  Yearly: <strong className="text-[#C2410C]">{formatINR(customerPlanPrices.yearly)}</strong>
+                </span>
+              </div>
+            </div>
+          )}
+        </Card>
+      )}
 
       {/* Platform Admin & Dealership Accounts Section */}
       {isAdmin && (

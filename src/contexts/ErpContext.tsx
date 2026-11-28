@@ -1,6 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import type { BusinessDatabaseState, ModuleKey, UserAccount } from '../types';
-import { erpClient } from '../services/database/client';
+import { erpClient, isImpersonatingSession } from '../services/database/client';
 
 interface ToastMessage {
   id: string;
@@ -12,14 +12,17 @@ interface ErpContextValue {
   user: UserAccount | null;
   state: BusinessDatabaseState | null;
   loading: boolean;
+  impersonatingFromAdmin: boolean;
   toasts: ToastMessage[];
   notify: (type: ToastMessage['type'], text: string) => void;
   dismissToast: (id: string) => void;
   login: (email: string, password: string) => Promise<void>;
-  demoLogin: (role?: 'owner' | 'manager' | 'cashier' | 'accountant') => Promise<void>;
   logout: () => Promise<void>;
+  loginAsCustomer: (account: UserAccount) => Promise<void>;
+  returnToAdmin: () => Promise<void>;
   refreshState: () => Promise<void>;
   setStateDirectly: (next: BusinessDatabaseState) => void;
+  updateCurrentUser: (nextUser: UserAccount) => void;
   hasPermission: (mod: ModuleKey) => boolean;
 }
 
@@ -29,6 +32,7 @@ export function ErpProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<UserAccount | null>(null);
   const [state, setState] = useState<BusinessDatabaseState | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
+  const [impersonatingFromAdmin, setImpersonatingFromAdmin] = useState<boolean>(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
   const notify = useCallback((type: ToastMessage['type'], text: string) => {
@@ -44,15 +48,17 @@ export function ErpProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const refreshState = useCallback(async () => {
+    if (!user) return;
     const next = await erpClient.getState();
     setState(next);
-  }, []);
+  }, [user]);
 
   const login = useCallback(async (email: string, password: string) => {
     setLoading(true);
     try {
       const res = await erpClient.login(email, password);
       setUser(res.user);
+      setImpersonatingFromAdmin(false);
       const next = await erpClient.getState();
       setState(next);
       notify('success', `Signed in as ${res.user.name}`);
@@ -61,47 +67,80 @@ export function ErpProvider({ children }: { children: React.ReactNode }) {
     }
   }, [notify]);
 
-  const demoLogin = useCallback(
-    async (role: 'owner' | 'manager' | 'cashier' | 'accountant' = 'owner') => {
-      setLoading(true);
-      try {
-        const res = await erpClient.demoLogin(role);
-        setUser(res.user);
-        const next = await erpClient.getState();
-        setState(next);
-        notify('info', `Signed into Preview Sandbox as ${res.user.name} (${res.user.role})`);
-      } finally {
-        setLoading(false);
-      }
-    },
-    [notify]
-  );
-
   const logout = useCallback(async () => {
     await erpClient.logout();
     setUser(null);
     setState(null);
+    setImpersonatingFromAdmin(false);
     notify('info', 'Signed out safely.');
   }, [notify]);
 
-  // Capture ?autostart=1 synchronously before React Router strips search params on redirect
-  const autostartRef = React.useRef<boolean>(
-    typeof window !== 'undefined' &&
-      new URLSearchParams(window.location.search).get('autostart') === '1'
+  const loginAsCustomer = useCallback(
+    async (target: UserAccount) => {
+      if (!user) throw new Error('Please sign in as Platform Admin first.');
+      setLoading(true);
+      try {
+        const res = await erpClient.impersonateAccount(target, user);
+        setUser(res.user);
+        setState(res.state);
+        setImpersonatingFromAdmin(isImpersonatingSession());
+        notify(
+          'success',
+          `Signed in as ${res.user.subscription?.dealershipName || res.user.name} (${res.user.email})`
+        );
+      } finally {
+        setLoading(false);
+      }
+    },
+    [user, notify]
   );
 
-  useEffect(() => {
-    if (autostartRef.current && !user) {
-      autostartRef.current = false;
-      demoLogin('owner').catch(() => {});
+  const returnToAdmin = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res = await erpClient.restoreAdminSession();
+      setUser(res.user);
+      setState(res.state);
+      setImpersonatingFromAdmin(false);
+      notify('info', 'Returned to Admin Provisioning Console.');
+    } finally {
+      setLoading(false);
     }
-  }, [demoLogin, user]);
+  }, [notify]);
 
-  // Subscribe to Firebase Realtime Database when live Firebase is configured
+  // Keep signed-in user record synced when state.users updates (e.g. subscription payment/plan switch)
+  useEffect(() => {
+    if (!user || !state?.users) return;
+    const latest =
+      state.users[user.uid] ||
+      Object.values(state.users).find(
+        (u) => u.email.toLowerCase() === user.email.toLowerCase()
+      );
+    if (latest && latest.updatedAt && latest.updatedAt !== user.updatedAt) {
+      setUser((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          ...latest,
+          isPlatformAdmin: prev.isPlatformAdmin,
+        };
+      });
+    }
+  }, [state, user]);
+
+  // Subscribe to Firebase Realtime Database when operating in live Firebase mode
   useEffect(() => {
     if (!user || !erpClient.isFirebaseLive) return;
     const unsub = erpClient.subscribeFirebaseBusiness(
-      (liveState) => setState(liveState),
+      (liveState) => {
+        setState((prev) => {
+          if (!prev) return liveState;
+          return {
+            ...liveState,
+            users: erpClient.mergeUsers(prev.users, liveState.users),
+          };
+        });
+      },
       (err) => notify('error', `Realtime sync error: ${err.message}`)
     );
     return () => unsub();
@@ -122,14 +161,17 @@ export function ErpProvider({ children }: { children: React.ReactNode }) {
         user,
         state,
         loading,
+        impersonatingFromAdmin,
         toasts,
         notify,
         dismissToast,
         login,
-        demoLogin,
         logout,
+        loginAsCustomer,
+        returnToAdmin,
         refreshState,
         setStateDirectly: setState,
+        updateCurrentUser: setUser,
         hasPermission,
       }}
     >

@@ -2,20 +2,105 @@ import type {
   AccountSubscription,
   ActiveLoginSession,
   SubscriptionCycle,
+  SubscriptionPaymentRecord,
   SubscriptionStatus,
   UserAccount,
 } from '../../types';
-import { round2, todayISO } from '../../utils/format';
+import { generateId, round2, todayISO } from '../../utils/format';
 
 export const DEFAULT_MAX_CONCURRENT_LOGINS = 2;
 export const MIN_CONCURRENT_LOGINS = 1;
 export const MAX_CONCURRENT_LOGINS = 25;
+export const PLAN_SPLIT_MARKUP = 500;
+
+export interface SubscriptionPlanPricing {
+  yearly: number;
+  quarterly: number;
+  monthly: number;
+}
 
 export function sanitizeMaxLogins(value: unknown): number {
   const num = Math.floor(Number(value));
   if (!Number.isFinite(num) || num < MIN_CONCURRENT_LOGINS) return MIN_CONCURRENT_LOGINS;
   if (num > MAX_CONCURRENT_LOGINS) return MAX_CONCURRENT_LOGINS;
   return num;
+}
+
+/**
+ * Automatically derives Quarterly and Monthly subscription package prices from an
+ * Admin-supplied Yearly base price by dividing and adding ₹500 (not exact division).
+ * Example: ₹8,500 / yr -> Quarterly = Math.round(8500 / 4) + 500 = ₹2,625;
+ *                         Monthly   = Math.round(8500 / 12) + 500 = ₹1,208.
+ */
+export function calculateSubscriptionPlans(
+  yearlyPrice: number,
+  markup = PLAN_SPLIT_MARKUP
+): SubscriptionPlanPricing {
+  const yearly = round2(Math.max(0, Number(yearlyPrice) || 0));
+  if (yearly <= 0) {
+    return { yearly: 0, quarterly: 0, monthly: 0 };
+  }
+  const safeMarkup = Math.max(0, Number(markup) || 0);
+  const quarterly = round2(Math.round(yearly / 4) + safeMarkup);
+  const monthly = round2(Math.round(yearly / 12) + safeMarkup);
+  return { yearly, quarterly, monthly };
+}
+
+export function getPriceForCycle(
+  plans: SubscriptionPlanPricing,
+  cycle: SubscriptionCycle
+): number {
+  if (cycle === 'Yearly') return plans.yearly;
+  if (cycle === 'Quarterly') return plans.quarterly;
+  return plans.monthly;
+}
+
+export function resolveSubscriptionPlanPrices(
+  subscription?: AccountSubscription
+): SubscriptionPlanPricing {
+  if (!subscription) return { yearly: 0, quarterly: 0, monthly: 0 };
+
+  if (subscription.yearlyPrice && subscription.yearlyPrice > 0) {
+    const derived = calculateSubscriptionPlans(subscription.yearlyPrice);
+    return {
+      yearly: round2(subscription.yearlyPrice),
+      quarterly:
+        subscription.quarterlyPrice && subscription.quarterlyPrice > 0
+          ? round2(subscription.quarterlyPrice)
+          : derived.quarterly,
+      monthly:
+        subscription.monthlyPrice && subscription.monthlyPrice > 0
+          ? round2(subscription.monthlyPrice)
+          : derived.monthly,
+    };
+  }
+
+  // Fallback for legacy accounts provisioned before yearlyPrice was explicitly set
+  const baseAmt = Math.max(0, Number(subscription.planAmount) || 0);
+  if (baseAmt <= 0) return { yearly: 0, quarterly: 0, monthly: 0 };
+
+  if (subscription.billingCycle === 'Yearly') {
+    return calculateSubscriptionPlans(baseAmt);
+  }
+  if (subscription.billingCycle === 'Quarterly') {
+    const inferredYearly = round2(baseAmt * 4);
+    const derived = calculateSubscriptionPlans(inferredYearly);
+    return { ...derived, quarterly: round2(baseAmt) };
+  }
+  const inferredYearly = round2(baseAmt * 12);
+  const derived = calculateSubscriptionPlans(inferredYearly);
+  return { ...derived, monthly: round2(baseAmt) };
+}
+
+export function addMonthsISO(baseIso: string, months: number): string {
+  const parts = (baseIso || todayISO()).split('-').map(Number);
+  const year = parts[0] || new Date().getFullYear();
+  const month = (parts[1] || 1) - 1;
+  const day = parts[2] || 1;
+  const d = new Date(year, month + months, day);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
+    d.getDate()
+  ).padStart(2, '0')}`;
 }
 
 export function deriveSubscriptionStatus(params: {
@@ -51,14 +136,51 @@ export function buildAccountSubscription(input: {
   trialEndDate: string;
   paymentPeriodStart: string;
   paymentPeriodEnd: string;
-  planAmount: number;
+  yearlyPrice?: number;
+  quarterlyPrice?: number;
+  monthlyPrice?: number;
+  planAmount?: number;
   amountPaid?: number;
   amountDue?: number;
   status?: SubscriptionStatus;
   lastPaymentDate?: string;
+  paymentHistory?: SubscriptionPaymentRecord[];
   notes?: string;
 }): AccountSubscription {
-  const planAmount = round2(Math.max(0, Number(input.planAmount) || 0));
+  const billingCycle: SubscriptionCycle = input.billingCycle || 'Monthly';
+  const rawYearly = Number(input.yearlyPrice);
+  const hasYearly = Number.isFinite(rawYearly) && rawYearly > 0;
+  const computedPlans = hasYearly ? calculateSubscriptionPlans(rawYearly) : null;
+
+  const yearlyPrice = computedPlans ? computedPlans.yearly : undefined;
+  const quarterlyPrice = computedPlans
+    ? input.quarterlyPrice && Number(input.quarterlyPrice) > 0
+      ? round2(Number(input.quarterlyPrice))
+      : computedPlans.quarterly
+    : undefined;
+  const monthlyPrice = computedPlans
+    ? input.monthlyPrice && Number(input.monthlyPrice) > 0
+      ? round2(Number(input.monthlyPrice))
+      : computedPlans.monthly
+    : undefined;
+
+  const fallbackPlanAmt = computedPlans
+    ? getPriceForCycle(
+        {
+          yearly: yearlyPrice || 0,
+          quarterly: quarterlyPrice || 0,
+          monthly: monthlyPrice || 0,
+        },
+        billingCycle
+      )
+    : 0;
+
+  const suppliedPlanAmount =
+    input.planAmount !== undefined && input.planAmount !== null && !Number.isNaN(Number(input.planAmount))
+      ? round2(Math.max(0, Number(input.planAmount)))
+      : fallbackPlanAmt;
+
+  const planAmount = suppliedPlanAmount > 0 ? suppliedPlanAmount : fallbackPlanAmt;
   const amountPaid = round2(Math.max(0, Number(input.amountPaid) || 0));
   const computedDue =
     input.amountDue !== undefined && input.amountDue !== null && !Number.isNaN(Number(input.amountDue))
@@ -88,16 +210,20 @@ export function buildAccountSubscription(input: {
   return {
     dealershipName: input.dealershipName.trim() || 'Dealership Account',
     planName: (input.planName || 'Standard EV ERP').trim(),
-    billingCycle: input.billingCycle || 'Monthly',
+    billingCycle,
     trialStartDate: input.trialStartDate,
     trialEndDate: input.trialEndDate,
     paymentPeriodStart: input.paymentPeriodStart,
     paymentPeriodEnd: input.paymentPeriodEnd,
+    yearlyPrice,
+    quarterlyPrice,
+    monthlyPrice,
     planAmount,
     amountPaid,
     amountDue: computedDue,
     status,
     lastPaymentDate: input.lastPaymentDate || (amountPaid > 0 ? todayISO() : undefined),
+    paymentHistory: Array.isArray(input.paymentHistory) ? input.paymentHistory : [],
     notes: input.notes?.trim() || undefined,
   };
 }
@@ -105,7 +231,8 @@ export function buildAccountSubscription(input: {
 export function applySubscriptionPayment(
   subscription: AccountSubscription,
   paymentAmount: number,
-  paymentDate = todayISO()
+  paymentDate = todayISO(),
+  meta?: { method?: string; reference?: string; recordedBy?: string }
 ): AccountSubscription {
   const amt = round2(Number(paymentAmount));
   if (!Number.isFinite(amt) || amt <= 0) {
@@ -123,11 +250,96 @@ export function applySubscriptionPayment(
     asOfDate: paymentDate,
   });
 
+  const entry: SubscriptionPaymentRecord = {
+    id: generateId('subpay'),
+    date: paymentDate,
+    amount: amt,
+    billingCycle: subscription.billingCycle,
+    method: meta?.method || 'Admin Recorded',
+    reference: meta?.reference?.trim() || undefined,
+    recordedBy: meta?.recordedBy || 'Admin',
+  };
+
   return {
     ...subscription,
     amountPaid: nextPaid,
     amountDue: nextDue,
     lastPaymentDate: paymentDate,
+    status: nextStatus,
+    paymentHistory: [entry, ...(subscription.paymentHistory || [])],
+  };
+}
+
+export function selectCustomerSubscriptionPlan(
+  subscription: AccountSubscription,
+  cycle: SubscriptionCycle,
+  options?: {
+    payNow?: boolean;
+    paymentMethod?: string;
+    reference?: string;
+    paymentDate?: string;
+    recordedBy?: string;
+  }
+): AccountSubscription {
+  const plans = resolveSubscriptionPlanPrices(subscription);
+  const selectedPrice = getPriceForCycle(plans, cycle);
+  if (selectedPrice <= 0) {
+    throw new Error('Subscription pricing has not been configured by the administrator yet.');
+  }
+
+  const paymentDate = options?.paymentDate || todayISO();
+  const monthsToAdd = cycle === 'Yearly' ? 12 : cycle === 'Quarterly' ? 3 : 1;
+  const periodStart = options?.payNow ? paymentDate : subscription.paymentPeriodStart || paymentDate;
+  const periodEnd = addMonthsISO(periodStart, monthsToAdd);
+
+  if (options?.payNow) {
+    const entry: SubscriptionPaymentRecord = {
+      id: generateId('subpay'),
+      date: paymentDate,
+      amount: selectedPrice,
+      billingCycle: cycle,
+      method: options.paymentMethod || 'UPI',
+      reference: options.reference?.trim() || undefined,
+      recordedBy: options.recordedBy || 'Customer',
+    };
+
+    return {
+      ...subscription,
+      billingCycle: cycle,
+      yearlyPrice: plans.yearly,
+      quarterlyPrice: plans.quarterly,
+      monthlyPrice: plans.monthly,
+      planAmount: selectedPrice,
+      paymentPeriodStart: periodStart,
+      paymentPeriodEnd: periodEnd,
+      amountPaid: round2((subscription.amountPaid || 0) + selectedPrice),
+      amountDue: 0,
+      lastPaymentDate: paymentDate,
+      status: 'Active',
+      paymentHistory: [entry, ...(subscription.paymentHistory || [])],
+    };
+  }
+
+  const nextStatus = deriveSubscriptionStatus({
+    requestedStatus: subscription.status === 'Suspended' ? 'Suspended' : undefined,
+    trialStartDate: subscription.trialStartDate,
+    trialEndDate: subscription.trialEndDate,
+    paymentPeriodStart: periodStart,
+    paymentPeriodEnd: periodEnd,
+    amountDue: selectedPrice,
+    asOfDate: paymentDate,
+  });
+
+  return {
+    ...subscription,
+    billingCycle: cycle,
+    yearlyPrice: plans.yearly,
+    quarterlyPrice: plans.quarterly,
+    monthlyPrice: plans.monthly,
+    planAmount: selectedPrice,
+    paymentPeriodStart: periodStart,
+    paymentPeriodEnd: periodEnd,
+    amountDue: selectedPrice,
     status: nextStatus,
   };
 }

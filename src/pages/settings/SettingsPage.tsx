@@ -1,7 +1,8 @@
-import React, { useMemo, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import React, { useEffect, useMemo, useState } from 'react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { Download, Plus, ShieldCheck, Upload } from 'lucide-react';
 import { useErp } from '../../contexts/ErpContext';
+import { CustomerSubscriptionPanel } from '../../components/subscription/CustomerSubscriptionPanel';
 import { erpClient, getSessionMode } from '../../services/database/client';
 import { firebaseConfig } from '../../services/firebase/config';
 import {
@@ -36,8 +37,28 @@ const MODULE_KEYS: ModuleKey[] = [
 export function SettingsPage() {
   const { state, user, setStateDirectly, notify } = useErp();
   const navigate = useNavigate();
-  const [tab, setTab] = useState<'business' | 'users' | 'opening' | 'audit'>('business');
+  const [searchParams, setSearchParams] = useSearchParams();
+  type SettingsTab = 'subscription' | 'business' | 'users' | 'opening' | 'audit';
+  const queryTab = searchParams.get('tab') as SettingsTab | null;
+  const [tab, setTab] = useState<SettingsTab>(
+    queryTab && ['subscription', 'business', 'users', 'opening', 'audit'].includes(queryTab)
+      ? queryTab
+      : user?.subscription
+      ? 'subscription'
+      : 'business'
+  );
   const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (queryTab && ['subscription', 'business', 'users', 'opening', 'audit'].includes(queryTab)) {
+      setTab(queryTab);
+    }
+  }, [queryTab]);
+
+  const handleTabChange = (nextTab: SettingsTab) => {
+    setTab(nextTab);
+    setSearchParams({ tab: nextTab }, { replace: true });
+  };
 
   const primaryBranch = state?.branches[DEFAULT_BRANCH_ID];
 
@@ -236,36 +257,21 @@ export function SettingsPage() {
     }
   };
 
-  const handleResetWorkspace = async (mode: 'clean' | 'demo') => {
-    setSubmitting(true);
-    try {
-      const res = (await erpClient.resetWorkspace(mode)) as { state?: BusinessDatabaseState };
-      if (res.state) setStateDirectly(res.state);
-      notify(
-        'success',
-        mode === 'clean'
-          ? 'Switched to clean zero-balance workspace ready for real opening balances.'
-          : 'Restored balanced preview sandbox dataset.'
-      );
-    } catch (err) {
-      notify('error', (err as Error).message);
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
   return (
     <div className="space-y-6">
       <SegmentedTabs
         value={tab}
-        onChange={setTab}
+        onChange={handleTabChange}
         tabs={[
+          { id: 'subscription', label: 'My Subscription & Plans' },
           { id: 'business', label: 'Business & Branch' },
           { id: 'users', label: 'Users & Roles', count: Object.keys(state.users).length },
           { id: 'opening', label: 'Opening Balance Import' },
           { id: 'audit', label: 'Audit Logs', count: Object.keys(state.auditLogs).length },
         ]}
       />
+
+      {tab === 'subscription' && <CustomerSubscriptionPanel />}
 
       {tab === 'business' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
@@ -415,42 +421,14 @@ export function SettingsPage() {
                 <span className="font-mono text-[#171717]">{firebaseConfig.databaseURL}</span>
               </p>
               <p>
-                Active Session:{' '}
-                <span className="font-semibold text-[#F57C00]">
+                Active Connection:{' '}
+                <span className="font-semibold text-[#16A34A]">
                   {getSessionMode() === 'firebase'
                     ? 'Live Firebase Auth + RTDB'
-                    : 'Preview Sandbox Engine'}
+                    : 'Connected to Firebase & Server'}
                 </span>
               </p>
             </div>
-
-            {getSessionMode() === 'sandbox' && isOwner && (
-              <div className="pt-4 border-t border-[#E5E7EB] space-y-2.5">
-                <p className="text-xs font-semibold text-[#171717]">Sandbox Data Controls</p>
-                <p className="text-xs text-[#737373]">
-                  Start from zero balances to enter your real opening register, or restore preview
-                  demo data.
-                </p>
-                <div className="flex flex-col gap-2">
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    disabled={submitting}
-                    onClick={() => handleResetWorkspace('clean')}
-                  >
-                    Start Clean (Zero Balances)
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    disabled={submitting}
-                    onClick={() => handleResetWorkspace('demo')}
-                  >
-                    Load Preview Demo Data
-                  </Button>
-                </div>
-              </div>
-            )}
           </Card>
         </div>
       )}
@@ -464,10 +442,12 @@ export function SettingsPage() {
             </p>
             {isOwner && (
               <div className="flex items-center gap-2">
-                <Button variant="secondary" onClick={() => navigate('/admin')}>
-                  <ShieldCheck className="h-4 w-4 text-[#F57C00]" />
-                  <span>Admin Provisioning Console</span>
-                </Button>
+                {user.isPlatformAdmin && (
+                  <Button variant="secondary" onClick={() => navigate('/admin')}>
+                    <ShieldCheck className="h-4 w-4 text-[#F57C00]" />
+                    <span>Admin Provisioning Console</span>
+                  </Button>
+                )}
                 <Button onClick={() => setAddUserOpen(true)}>
                   <Plus className="h-4 w-4" />
                   <span>Add Staff Account</span>
