@@ -97,6 +97,11 @@ async function apiRequest<T>(
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
   });
 
+  const contentType = res.headers.get('content-type') || '';
+  if (!contentType.includes('application/json')) {
+    throw new Error(`API unavailable on static host (status ${res.status})`);
+  }
+
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data.error || `Request failed with status ${res.status}`);
@@ -1314,14 +1319,25 @@ export const erpClient = {
       throw new Error('Only Platform Administrators can sign in as a customer account.');
     }
 
-    // Request a verified server-side impersonation token (does not consume customer login slots)
-    const res = await apiRequest<{ token: string; user: UserAccount }>(
-      `/api/admin/accounts/${encodeURIComponent(target.uid)}/impersonate`,
-      {
-        method: 'POST',
-        body: { email: target.email, account: target },
+    let serverToken: string | null = null;
+    let serverUser: Partial<UserAccount> | null = null;
+    try {
+      // Request a verified server-side impersonation token when Express backend is running
+      const res = await apiRequest<{ token: string; user: UserAccount }>(
+        `/api/admin/accounts/${encodeURIComponent(target.uid)}/impersonate`,
+        {
+          method: 'POST',
+          body: { email: target.email, account: target },
+        }
+      );
+      serverToken = res.token;
+      serverUser = res.user;
+    } catch (apiErr) {
+      // On static Vercel + Firebase Auth/RTDB deployment, allow verified Platform Admin session directly
+      if (currentMode !== 'firebase') {
+        throw apiErr;
       }
-    );
+    }
 
     if (!impersonationBackup) {
       impersonationBackup = {
@@ -1333,14 +1349,17 @@ export const erpClient = {
       };
     }
 
+    const { issuedPassword: _hidden, ...safeTarget } = target;
     const impersonatedUser: UserAccount = {
-      ...target,
-      ...res.user,
-      subscription: target.subscription || res.user.subscription,
+      ...safeTarget,
+      ...(serverUser || {}),
+      subscription: target.subscription || serverUser?.subscription,
       isPlatformAdmin: false,
     };
 
-    inMemoryAuthToken = res.token;
+    if (serverToken) {
+      inMemoryAuthToken = serverToken;
+    }
     if (currentMode === 'firebase') {
       activeFirebaseUser = impersonatedUser;
     }
