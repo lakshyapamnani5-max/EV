@@ -63,22 +63,31 @@
 }
 
 @media print {
-  body {
-    background: #FFFFFF !important;
+  @page {
+    size: A4 portrait;
+    margin: 6mm;
+  }
+  body * {
+    visibility: hidden;
+  }
+  .print-invoice-sheet,
+  .print-invoice-sheet * {
+    visibility: visible;
+  }
+  .print-invoice-sheet {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 100% !important;
+    max-width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    box-shadow: none !important;
+    border: none !important;
+    background: #ffffff !important;
     color: #000000 !important;
   }
   .no-print {
     display: none !important;
-  }
-  .print-only {
-    display: block !important;
-  }
-  .print-invoice-sheet {
-    box-shadow: none !important;
-    border: none !important;
-    margin: 0 !important;
-    padding: 0 !important;
-    width: 100% !important;
-    max-width: 100% !important;
   }
 }

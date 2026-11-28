@@ -3,6 +3,8 @@
   "authDomain": "evdealership-87f07.firebaseapp.com",
   "databaseURL": "https://evdealership-87f07-default-rtdb.firebaseio.com",
   "projectId": "evdealership-87f07",
+  "storageBucket": "evdealership-87f07.firebasestorage.app",
   "messagingSenderId": "1042070242016",
-  "appId": "1:1042070242016:web:17aa9b58191feeb521c685"
+  "appId": "1:1042070242016:web:17aa9b58191feeb521c685",
+  "measurementId": "G-RGSRNDCZJR"
 }

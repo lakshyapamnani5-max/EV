@@ -195,7 +195,6 @@ export function PartiesPage() {
             <Search className="h-4 w-4 text-[#737373] absolute left-3 top-1/2 -translate-y-1/2" />
             <Input
               aria-label="Search parties"
-              placeholder="Name, mobile, GSTIN..."
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               className="pl-9"
@@ -325,7 +324,6 @@ export function PartiesPage() {
               <Input
                 id="pty-gst"
                 className="font-mono uppercase"
-                placeholder="15-character GSTIN"
                 value={form.gstin}
                 onChange={(e) => setForm({ ...form, gstin: e.target.value })}
               />

@@ -277,7 +277,6 @@ export function ReportsPage() {
                     type="number"
                     step="0.01"
                     min="0"
-                    placeholder={String(reportData.cashBank.cashInHand)}
                     value={actualCash}
                     onChange={(e) => setActualCash(e.target.value)}
                   />
@@ -296,7 +295,6 @@ export function ReportsPage() {
                     id="cls-bank"
                     type="number"
                     step="0.01"
-                    placeholder={String(reportData.cashBank.bankBalance)}
                     value={verifiedBank}
                     onChange={(e) => setVerifiedBank(e.target.value)}
                   />
@@ -322,7 +320,6 @@ export function ReportsPage() {
                   <Input
                     id="cls-exp"
                     required
-                    placeholder="Explain the cash/bank variance to post reconciliation journal..."
                     value={explanation}
                     onChange={(e) => setExplanation(e.target.value)}
                   />

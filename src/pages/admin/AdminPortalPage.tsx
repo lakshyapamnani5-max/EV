@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   ArrowLeft,
@@ -73,11 +73,11 @@ function getDefaultProvisionForm() {
 }
 
 export function AdminPortalPage() {
-  const { user, state, login, demoLogin, logout, setStateDirectly, notify, loading } = useErp();
+  const { user, state, login, logout, setStateDirectly, notify, loading, refreshState } = useErp();
   const navigate = useNavigate();
 
   // Admin Login Form state when not yet signed in as Admin
-  const [adminEmail, setAdminEmail] = useState('owner@voltedge-ev.in');
+  const [adminEmail, setAdminEmail] = useState('');
   const [adminPassword, setAdminPassword] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
 
@@ -85,6 +85,10 @@ export function AdminPortalPage() {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'ALL' | SubscriptionStatus>('ALL');
   const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    refreshState?.().catch(() => {});
+  }, [refreshState]);
 
   // Provision Modal
   const [provisionOpen, setProvisionOpen] = useState(false);
@@ -195,15 +199,6 @@ export function AdminPortalPage() {
     }
   };
 
-  const handleSandboxAdmin = async () => {
-    setAuthError(null);
-    try {
-      await demoLogin('owner');
-    } catch (err) {
-      setAuthError((err as Error).message);
-    }
-  };
-
   const handlePlanOrPaidChange = (field: 'planAmount' | 'amountPaid', value: string) => {
     setProvForm((prev) => {
       const nextPlan = field === 'planAmount' ? Number(value || 0) : Number(prev.planAmount || 0);
@@ -240,9 +235,20 @@ export function AdminPortalPage() {
         amountDue: Number(provForm.amountDue || 0),
         subscriptionStatus: provForm.subscriptionStatus,
         notes: provForm.notes,
-      })) as { state?: BusinessDatabaseState };
+      })) as { state?: BusinessDatabaseState; account?: UserAccount };
 
-      if (res.state) setStateDirectly(res.state);
+      if (res.state) {
+        setStateDirectly(res.state);
+      } else if (res.account && state) {
+        setStateDirectly({
+          ...state,
+          users: {
+            ...state.users,
+            [res.account.uid]: res.account,
+          },
+        });
+      }
+      await refreshState?.();
       notify(
         'success',
         `Provisioned ${provForm.dealershipName} (${provForm.email}) with max ${provForm.maxConcurrentLogins} concurrent login(s).`
@@ -306,6 +312,7 @@ export function AdminPortalPage() {
       })) as { state?: BusinessDatabaseState };
 
       if (res.state) setStateDirectly(res.state);
+      await refreshState?.();
       notify('success', `Updated account settings for ${editTarget.email}.`);
       setEditTarget(null);
     } catch (err) {
@@ -323,6 +330,7 @@ export function AdminPortalPage() {
         maxConcurrentLogins: nextVal,
       })) as { state?: BusinessDatabaseState };
       if (res.state) setStateDirectly(res.state);
+      await refreshState?.();
       notify('info', `Login limit for ${acc.email} set to ${nextVal} device(s).`);
     } catch (err) {
       notify('error', (err as Error).message);
@@ -335,6 +343,7 @@ export function AdminPortalPage() {
         state?: BusinessDatabaseState;
       };
       if (res.state) setStateDirectly(res.state);
+      await refreshState?.();
       notify('info', `Active sessions cleared for ${acc.email}.`);
     } catch (err) {
       notify('error', (err as Error).message);
@@ -351,6 +360,7 @@ export function AdminPortalPage() {
         state?: BusinessDatabaseState;
       };
       if (res.state) setStateDirectly(res.state);
+      await refreshState?.();
       notify('success', `Recorded ${formatINR(amt)} payment for ${paymentTarget.email}.`);
       setPaymentTarget(null);
       setPaymentAmount('');
@@ -426,7 +436,6 @@ export function AdminPortalPage() {
                   id="admin-password"
                   type="password"
                   required
-                  placeholder="Enter administrator password"
                   value={adminPassword}
                   onChange={(e) => setAdminPassword(e.target.value)}
                 />
@@ -435,18 +444,6 @@ export function AdminPortalPage() {
                 {loading ? 'Verifying...' : 'Sign In to Admin Console'}
               </Button>
             </form>
-
-            <div className="mt-5 pt-5 border-t border-[#E5E7EB]">
-              <Button
-                type="button"
-                variant="secondary"
-                className="w-full"
-                disabled={loading}
-                onClick={handleSandboxAdmin}
-              >
-                Open Preview Admin Console
-              </Button>
-            </div>
           </Card>
         </div>
       </div>
@@ -571,7 +568,6 @@ export function AdminPortalPage() {
             <Search className="h-4 w-4 text-[#737373] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <Input
               aria-label="Search accounts"
-              placeholder="Search dealership, name, email..."
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               className="pl-9"
@@ -774,7 +770,6 @@ export function AdminPortalPage() {
                 <Input
                   id="prov-dealer"
                   required
-                  placeholder="e.g., Apex EV Motors Nashik"
                   value={provForm.dealershipName}
                   onChange={(e) => setProvForm({ ...provForm, dealershipName: e.target.value })}
                 />
@@ -784,7 +779,6 @@ export function AdminPortalPage() {
                 <Input
                   id="prov-holder"
                   required
-                  placeholder="e.g., Rohan Joshi"
                   value={provForm.name}
                   onChange={(e) => setProvForm({ ...provForm, name: e.target.value })}
                 />
@@ -795,7 +789,6 @@ export function AdminPortalPage() {
                   id="prov-email"
                   type="email"
                   required
-                  placeholder="owner@apexev.in"
                   value={provForm.email}
                   onChange={(e) => setProvForm({ ...provForm, email: e.target.value })}
                 />
@@ -807,7 +800,6 @@ export function AdminPortalPage() {
                   type="password"
                   required
                   minLength={6}
-                  placeholder="Set strong password"
                   value={provForm.password}
                   onChange={(e) => setProvForm({ ...provForm, password: e.target.value })}
                 />
@@ -816,7 +808,6 @@ export function AdminPortalPage() {
                 <Label htmlFor="prov-mobile">Mobile Number</Label>
                 <Input
                   id="prov-mobile"
-                  placeholder="98XXXXXXXX"
                   value={provForm.mobile}
                   onChange={(e) => setProvForm({ ...provForm, mobile: e.target.value })}
                 />
@@ -990,7 +981,6 @@ export function AdminPortalPage() {
               <Label htmlFor="prov-notes">Admin Billing Notes</Label>
               <Input
                 id="prov-notes"
-                placeholder="Optional payment terms, UPI/NEFT ref, or reminders"
                 value={provForm.notes}
                 onChange={(e) => setProvForm({ ...provForm, notes: e.target.value })}
               />

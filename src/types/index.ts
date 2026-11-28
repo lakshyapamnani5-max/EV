@@ -131,9 +131,9 @@ export interface VehicleRecord extends BaseRecord {
   model: string;
   variant: string;
   colour: string;
-  chassisNumber: string;
-  motorNumber: string;
-  batterySerialNumber: string;
+  chassisNumber?: string;
+  motorNumber?: string;
+  batterySerialNumber?: string;
   purchaseCost: number;
   additionalLandedCost: number;
   totalCost: number;
@@ -261,9 +261,9 @@ export interface PurchaseLineItem {
     model: string;
     variant: string;
     colour: string;
-    chassisNumber: string;
-    motorNumber: string;
-    batterySerialNumber: string;
+    chassisNumber?: string;
+    motorNumber?: string;
+    batterySerialNumber?: string;
     sellingPrice: number;
     warrantyMonths: number;
   };

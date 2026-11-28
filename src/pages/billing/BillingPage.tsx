@@ -22,7 +22,7 @@ import {
   SegmentedTabs,
   Select,
 } from '../../components/ui/primitives';
-import { formatDateIN, formatINR, generateId, round2, todayISO } from '../../utils/format';
+import { amountInWordsINR, formatDateIN, formatINR, generateId, round2, todayISO } from '../../utils/format';
 import { downloadInvoicePDF } from '../../utils/pdfInvoice';
 import type { BusinessDatabaseState, PaymentMethod, SaleInvoiceRecord } from '../../types';
 
@@ -174,7 +174,7 @@ export function BillingPage() {
         itemType: 'vehicle',
         itemId: v.id,
         name: `${v.brand} ${v.model} ${v.variant} (${v.colour})`,
-        subLabel: `Chassis: ${v.chassisNumber} · Motor: ${v.motorNumber} · Cost: ${formatINR(v.totalCost, false)}`,
+        subLabel: `Chassis: ${v.chassisNumber || '—'} · Motor: ${v.motorNumber || '—'} · Cost: ${formatINR(v.totalCost, false)}`,
         availableStock: 1,
         unitCost: v.totalCost,
         quantity: 1,
@@ -336,7 +336,6 @@ export function BillingPage() {
               <Search className="h-4 w-4 text-[#737373] absolute left-3 top-1/2 -translate-y-1/2" />
               <Input
                 aria-label="Search invoices"
-                placeholder="Invoice no, customer, chassis..."
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 className="pl-9"
@@ -528,7 +527,6 @@ export function BillingPage() {
                   <Search className="h-4 w-4 text-[#737373] absolute left-3 top-1/2 -translate-y-1/2" />
                   <Input
                     aria-label="Search stock to bill"
-                    placeholder="Search model, chassis, SKU..."
                     value={itemSearch}
                     onChange={(e) => setItemSearch(e.target.value)}
                     className="pl-9 h-9"
@@ -560,7 +558,7 @@ export function BillingPage() {
                               {v.brand} {v.model} · {v.variant}
                             </p>
                             <p className="text-[11px] font-mono text-[#737373] truncate">
-                              {v.chassisNumber} · {v.colour}
+                              {v.chassisNumber ? `${v.chassisNumber} · ${v.colour}` : v.colour}
                             </p>
                           </div>
                           <span className="text-xs font-semibold num-cell text-[#F57C00] shrink-0">
@@ -762,12 +760,12 @@ export function BillingPage() {
                   value={paymentMethod}
                   onChange={(e) => setPaymentMethod(e.target.value as PaymentMethod)}
                 >
-                  <option value="Cash">Cash (Full)</option>
-                  <option value="Bank">Bank Transfer (Full)</option>
-                  <option value="UPI">UPI (Full)</option>
-                  <option value="Card">Card (Full)</option>
+                  <option value="Cash">Cash (Increases Cash Balance)</option>
+                  <option value="Bank">Bank Transfer (Increases Bank Balance)</option>
+                  <option value="UPI">UPI (Increases Bank Balance)</option>
+                  <option value="Card">Card (Increases Bank Balance)</option>
                   <option value="Credit">Credit (Add to Customer Due)</option>
-                  <option value="Partial">Partial Payment (Split / Credit)</option>
+                  <option value="Partial">Partial Payment (Split Cash &amp; Bank)</option>
                 </Select>
               </div>
 
@@ -800,7 +798,6 @@ export function BillingPage() {
                 <Label htmlFor="pos-notes">Delivery / RTO Note (Optional)</Label>
                 <Input
                   id="pos-notes"
-                  placeholder="e.g. Delivered with 2 keys & charger"
                   value={notes}
                   onChange={(e) => setNotes(e.target.value)}
                 />
@@ -888,153 +885,403 @@ export function BillingPage() {
         open={Boolean(previewInvoice)}
         onClose={() => setPreviewInvoice(null)}
         title={previewInvoice ? `Invoice ${previewInvoice.invoiceNumber}` : 'Invoice'}
-        maxWidthClass="max-w-3xl"
+        maxWidthClass="max-w-4xl"
       >
-        {previewInvoice && (
-          <div className="space-y-5">
-            <div className="flex justify-end gap-2 no-print">
-              <Button
-                variant="secondary"
-                size="sm"
-                onClick={() => downloadInvoicePDF(previewInvoice, state.profile)}
-              >
-                <Download className="h-4 w-4" />
-                <span>Download PDF</span>
-              </Button>
-              <Button size="sm" onClick={() => window.print()}>
-                <Printer className="h-4 w-4" />
-                <span>Print Invoice</span>
-              </Button>
-            </div>
+        {previewInvoice && (() => {
+          const custGstin = previewInvoice.customerGstin || '';
+          const pan = custGstin ? custGstin.slice(2, 12) : '';
+          const totalQty = previewInvoice.items.reduce((acc, it) => acc + it.quantity, 0);
+          const gstRate = previewInvoice.items[0]?.gstRate || 5;
+          const halfRate = (gstRate / 2).toFixed(2);
+          const totalTax = previewInvoice.cgstTotal + previewInvoice.sgstTotal + previewInvoice.igstTotal;
+          const calcTotal = previewInvoice.taxableTotal + totalTax;
+          const diff = Math.round((previewInvoice.grandTotal - calcTotal) * 100) / 100;
 
-            <div className="print-invoice-sheet border border-[#E5E7EB] rounded-lg p-6 bg-white space-y-5">
-              <div className="flex flex-wrap justify-between gap-4 pb-4 border-b border-[#E5E7EB]">
-                <div>
-                  <h3 className="font-display text-lg font-bold text-[#171717]">
-                    {state.profile.businessName}
-                  </h3>
-                  <p className="text-xs text-[#525252] mt-1">{state.profile.address}</p>
-                  <p className="text-xs text-[#737373]">
-                    GSTIN: <span className="font-mono text-[#171717]">{state.profile.gstin}</span> ·{' '}
-                    {state.profile.mobile}
-                  </p>
-                </div>
-                <div className="text-right">
-                  <p className="text-sm font-bold text-[#F57C00]">
-                    {previewInvoice.invoiceType === 'GST' ? 'TAX INVOICE' : 'BILL OF SUPPLY'}
-                  </p>
-                  <p className="font-mono text-sm font-semibold text-[#171717] mt-1">
-                    {previewInvoice.invoiceNumber}
-                  </p>
-                  <p className="text-xs text-[#737373] num-cell">
-                    Date: {formatDateIN(previewInvoice.invoiceDate)}
-                  </p>
-                </div>
+          return (
+            <div className="space-y-4">
+              <div className="flex justify-end gap-2 no-print">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => downloadInvoicePDF(previewInvoice, state.profile)}
+                >
+                  <Download className="h-4 w-4" />
+                  <span>Download PDF</span>
+                </Button>
+                <Button size="sm" onClick={() => window.print()}>
+                  <Printer className="h-4 w-4" />
+                  <span>Print Invoice</span>
+                </Button>
               </div>
 
-              <div className="grid grid-cols-2 gap-4 text-xs">
-                <div>
-                  <p className="font-semibold text-[#171717]">Billed To</p>
-                  <p className="text-sm font-medium text-[#171717] mt-0.5">
-                    {previewInvoice.customerName}
-                  </p>
-                  <p className="text-[#525252]">{previewInvoice.customerAddress}</p>
-                  <p className="text-[#737373] font-mono">
-                    {previewInvoice.customerMobile}
-                    {previewInvoice.customerGstin ? ` · GSTIN: ${previewInvoice.customerGstin}` : ''}
-                  </p>
+              <div className="print-invoice-sheet bg-white text-black font-sans leading-tight text-[11px] p-2">
+                <div className="text-center font-bold text-xs tracking-wider mb-1">
+                  {previewInvoice.invoiceType === 'GST' ? 'TAX INVOICE' : 'BILL OF SUPPLY'}
                 </div>
-                <div className="text-right">
-                  <p className="font-semibold text-[#171717]">Settlement</p>
-                  <p className="text-[#525252] mt-0.5">
-                    Mode: {previewInvoice.paymentMethod} · Status: {previewInvoice.status}
-                  </p>
-                  <p className="text-[#525252] num-cell">
-                    Paid: {formatINR(previewInvoice.paidTotal)} · Due:{' '}
-                    {formatINR(previewInvoice.balanceDue)}
-                  </p>
-                </div>
-              </div>
 
-              <table className="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr className="border-y border-[#E5E7EB] bg-[#F8FAFC] text-[#737373]">
-                    <th className="py-2 px-2">Item &amp; Vehicle / SKU Details</th>
-                    <th className="py-2 px-2">HSN</th>
-                    <th className="py-2 px-2 text-right">Qty</th>
-                    <th className="py-2 px-2 text-right">Rate</th>
-                    <th className="py-2 px-2 text-right">GST</th>
-                    <th className="py-2 px-2 text-right">Amount</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#F1F5F9]">
-                  {previewInvoice.items.map((item) => (
-                    <tr key={item.id}>
-                      <td className="py-2.5 px-2">
-                        <p className="font-medium text-[#171717]">{item.name}</p>
-                        {item.itemType === 'vehicle' ? (
-                          <p className="font-mono text-[11px] text-[#737373]">
-                            Chassis: {item.skuOrChassis} · Motor: {item.motorNumber} · Battery:{' '}
-                            {item.batterySerialNumber}
-                          </p>
-                        ) : (
-                          <p className="font-mono text-[11px] text-[#737373]">
-                            SKU: {item.skuOrChassis}
-                          </p>
-                        )}
-                      </td>
-                      <td className="py-2.5 px-2 font-mono text-[#525252]">{item.hsnCode}</td>
-                      <td className="py-2.5 px-2 text-right num-cell">{item.quantity}</td>
-                      <td className="py-2.5 px-2 text-right num-cell">
-                        {formatINR(item.unitPrice)}
-                      </td>
-                      <td className="py-2.5 px-2 text-right num-cell">
-                        {previewInvoice.invoiceType === 'GST' ? `${item.gstRate}%` : '0%'}
-                      </td>
-                      <td className="py-2.5 px-2 text-right num-cell font-medium text-[#171717]">
-                        {formatINR(item.lineTotal)}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-
-              <div className="flex justify-end">
-                <div className="w-64 space-y-1.5 text-xs">
-                  <div className="flex justify-between text-[#525252]">
-                    <span>Taxable Value</span>
-                    <span className="num-cell">{formatINR(previewInvoice.taxableTotal)}</span>
-                  </div>
-                  {previewInvoice.invoiceType === 'GST' && (
-                    <>
-                      {previewInvoice.isInterState ? (
-                        <div className="flex justify-between text-[#525252]">
-                          <span>IGST</span>
-                          <span className="num-cell">{formatINR(previewInvoice.igstTotal)}</span>
+                <div className="border border-black">
+                  {/* Top Header Grid: Left (Seller, Consignee, Buyer) | Right (7 structured rows) */}
+                  <div className="flex border-b border-black">
+                    {/* Left Column */}
+                    <div className="w-1/2 border-r border-black flex flex-col justify-between">
+                      {/* Seller */}
+                      <div className="p-2 border-b border-black text-[11px]">
+                        <div className="font-bold text-xs">{state.profile.businessName || 'Smart Motors'}</div>
+                        <div className="text-[10px] text-neutral-800 whitespace-pre-line mt-0.5">
+                          {state.profile.address}
                         </div>
-                      ) : (
+                        <div className="text-[10px] mt-1 font-mono">
+                          GSTIN/UIN: <span className="font-bold">{state.profile.gstin}</span>
+                        </div>
+                        <div className="text-[10px]">
+                          State Name : {state.profile.state || 'Maharashtra'}, Code : {state.profile.stateCode || '27'}
+                        </div>
+                      </div>
+
+                      {/* Consignee (Ship to) */}
+                      <div className="p-2 border-b border-black text-[11px]">
+                        <div className="text-[10px] text-neutral-600">Consignee (Ship to)</div>
+                        <div className="font-bold text-xs">{previewInvoice.customerName}</div>
+                        {pan && <div className="text-[10px] font-mono">PAN- {pan}</div>}
+                        <div className="text-[10px] text-neutral-800 whitespace-pre-line">
+                          {previewInvoice.customerAddress}
+                        </div>
+                        <div className="text-[10px]">PHONE- {previewInvoice.customerMobile}</div>
+                        <div className="text-[10px]">
+                          State Name : {state.profile.state || 'Maharashtra'}, Code : {state.profile.stateCode || '27'}
+                        </div>
+                      </div>
+
+                      {/* Buyer (Bill to) */}
+                      <div className="p-2 text-[11px]">
+                        <div className="text-[10px] text-neutral-600">Buyer (Bill to)</div>
+                        <div className="font-bold text-xs">{previewInvoice.customerName}</div>
+                        {pan && <div className="text-[10px] font-mono">PAN- {pan}</div>}
+                        <div className="text-[10px] text-neutral-800 whitespace-pre-line">
+                          {previewInvoice.customerAddress}
+                        </div>
+                        <div className="text-[10px]">PHONE- {previewInvoice.customerMobile}</div>
+                        <div className="text-[10px]">
+                          State Name : {state.profile.state || 'Maharashtra'}, Code : {state.profile.stateCode || '27'}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Right Column (7 Rows) */}
+                    <div className="w-1/2 flex flex-col text-[10px]">
+                      {/* Row 1: Invoice No | e-Way Bill No | Dated */}
+                      <div className="flex border-b border-black min-h-[36px]">
+                        <div className="w-1/3 p-1 border-r border-black flex flex-col justify-between">
+                          <span className="text-[9px] text-neutral-600">Invoice No.</span>
+                          <span className="font-bold text-[11px] font-mono">{previewInvoice.invoiceNumber}</span>
+                        </div>
+                        <div className="w-1/3 p-1 border-r border-black flex flex-col justify-between">
+                          <span className="text-[9px] text-neutral-600">e-Way Bill No.</span>
+                          <span></span>
+                        </div>
+                        <div className="w-1/3 p-1 flex flex-col justify-between">
+                          <span className="text-[9px] text-neutral-600">Dated</span>
+                          <span className="font-bold text-[11px]">{formatDateIN(previewInvoice.invoiceDate)}</span>
+                        </div>
+                      </div>
+
+                      {/* Row 2: Delivery Note | Mode/Terms of Payment */}
+                      <div className="flex border-b border-black min-h-[30px]">
+                        <div className="w-1/2 p-1 border-r border-black flex flex-col justify-between">
+                          <span className="text-[9px] text-neutral-600">Delivery Note</span>
+                          <span></span>
+                        </div>
+                        <div className="w-1/2 p-1 flex flex-col justify-between">
+                          <span className="text-[9px] text-neutral-600">Mode/Terms of Payment</span>
+                          <span className="font-bold text-[10px]">{previewInvoice.paymentMethod}</span>
+                        </div>
+                      </div>
+
+                      {/* Row 3: Reference No. & Date. | Other References */}
+                      <div className="flex border-b border-black min-h-[36px]">
+                        <div className="w-1/2 p-1 border-r border-black flex flex-col justify-between">
+                          <span className="text-[9px] text-neutral-600">Reference No. &amp; Date.</span>
+                          <span className="font-mono text-[9px] text-neutral-800">
+                            {previewInvoice.operationId ? previewInvoice.operationId.slice(0, 16) : ''}
+                          </span>
+                        </div>
+                        <div className="w-1/2 p-1 flex flex-col justify-between">
+                          <span className="text-[9px] text-neutral-600">Other References</span>
+                          <span className="text-[8.5px] leading-tight font-medium">
+                            SERVICE COMPULSORY EVERY 3 MONTHS TO MAINTAIN WARRANTY.
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Row 4: Buyer's Order No. | Dated */}
+                      <div className="flex border-b border-black min-h-[26px]">
+                        <div className="w-1/2 p-1 border-r border-black flex flex-col justify-between">
+                          <span className="text-[9px] text-neutral-600">Buyer&apos;s Order No.</span>
+                          <span></span>
+                        </div>
+                        <div className="w-1/2 p-1 flex flex-col justify-between">
+                          <span className="text-[9px] text-neutral-600">Dated</span>
+                          <span></span>
+                        </div>
+                      </div>
+
+                      {/* Row 5: Dispatch Doc No. | Delivery Note Date */}
+                      <div className="flex border-b border-black min-h-[26px]">
+                        <div className="w-1/2 p-1 border-r border-black flex flex-col justify-between">
+                          <span className="text-[9px] text-neutral-600">Dispatch Doc No.</span>
+                          <span></span>
+                        </div>
+                        <div className="w-1/2 p-1 flex flex-col justify-between">
+                          <span className="text-[9px] text-neutral-600">Delivery Note Date</span>
+                          <span></span>
+                        </div>
+                      </div>
+
+                      {/* Row 6: Dispatched through | Destination */}
+                      <div className="flex border-b border-black min-h-[26px]">
+                        <div className="w-1/2 p-1 border-r border-black flex flex-col justify-between">
+                          <span className="text-[9px] text-neutral-600">Dispatched through</span>
+                          <span></span>
+                        </div>
+                        <div className="w-1/2 p-1 flex flex-col justify-between">
+                          <span className="text-[9px] text-neutral-600">Destination</span>
+                          <span className="font-medium">{state.profile.state || 'Maharashtra'}</span>
+                        </div>
+                      </div>
+
+                      {/* Row 7: Terms of Delivery */}
+                      <div className="p-1 flex flex-col justify-between min-h-[34px]">
+                        <span className="text-[9px] text-neutral-600">Terms of Delivery</span>
+                        <span className="text-[8.5px] leading-tight font-medium">
+                          1 YEAR CHARGER, MOTOR, CONTROLLER WARRANTY. 2+1 YEARS BATTERY WARRANTY.
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Main Table (Items Table with Full Vertical Dividers) */}
+                  <table className="w-full border-collapse text-[10px] table-fixed">
+                    <thead>
+                      <tr className="border-b border-black font-bold text-center bg-neutral-50/50">
+                        <th className="w-[5%] py-1.5 px-1 border-r border-black">Sl<br />No.</th>
+                        <th className="w-[43%] py-1.5 px-2 border-r border-black text-left">Description of Goods</th>
+                        <th className="w-[12%] py-1.5 px-1 border-r border-black text-center">HSN/SAC</th>
+                        <th className="w-[10%] py-1.5 px-1 border-r border-black text-right">Quantity</th>
+                        <th className="w-[12%] py-1.5 px-1 border-r border-black text-right">Rate</th>
+                        <th className="w-[6%] py-1.5 px-1 border-r border-black text-center">per</th>
+                        <th className="w-[12%] py-1.5 px-2 text-right">Amount</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {previewInvoice.items.map((item, idx) => {
+                        const baseAmt = item.taxableAmount || item.lineTotal;
+                        return (
+                          <tr key={item.id} className="align-top">
+                            <td className="py-1 px-1 border-r border-black text-center font-bold">{idx + 1}</td>
+                            <td className="py-1 px-2 border-r border-black">
+                              <div className="font-bold text-[11px]">{item.name}</div>
+                              <div className="italic text-[9.5px] text-neutral-800 space-y-0.5 mt-0.5">
+                                {item.itemType === 'vehicle' ? (
+                                  <>
+                                    <div>ELECTRIC TWO WHEELER WITH BATTERY &amp; CHARGER</div>
+                                    {item.skuOrChassis && <div>CHASSIS NO.- {item.skuOrChassis}</div>}
+                                    {item.motorNumber && <div>MOTOR NO.- {item.motorNumber}</div>}
+                                    {item.batterySerialNumber && <div>BATTERY DETAILS- {item.batterySerialNumber}</div>}
+                                    <div>CHARGER DETAILS- 60V 10AH OEM CHARGER</div>
+                                    <div>NON RTO VEHICLE SPEED LIMIT 25KM</div>
+                                  </>
+                                ) : (
+                                  item.skuOrChassis && <div>SKU / PART NO.- {item.skuOrChassis}</div>
+                                )}
+                              </div>
+                            </td>
+                            <td className="py-1 px-1 border-r border-black text-center font-mono">{item.hsnCode || '87112099'}</td>
+                            <td className="py-1 px-1 border-r border-black text-right font-bold whitespace-nowrap">{item.quantity} NOS</td>
+                            <td className="py-1 px-1 border-r border-black text-right font-mono">{formatINR(item.unitPrice)}</td>
+                            <td className="py-1 px-1 border-r border-black text-center">NOS</td>
+                            <td className="py-1 px-2 text-right font-bold font-mono">{formatINR(baseAmt)}</td>
+                          </tr>
+                        );
+                      })}
+
+                      {/* In-table Tax Rows */}
+                      {previewInvoice.invoiceType === 'GST' && (
                         <>
-                          <div className="flex justify-between text-[#525252]">
-                            <span>CGST</span>
-                            <span className="num-cell">{formatINR(previewInvoice.cgstTotal)}</span>
-                          </div>
-                          <div className="flex justify-between text-[#525252]">
-                            <span>SGST</span>
-                            <span className="num-cell">{formatINR(previewInvoice.sgstTotal)}</span>
-                          </div>
+                          {!previewInvoice.isInterState ? (
+                            <>
+                              <tr className="align-top">
+                                <td className="py-0.5 px-1 border-r border-black"></td>
+                                <td className="py-0.5 px-2 border-r border-black text-right font-bold italic">
+                                  Outward CGST @ {Number(halfRate).toFixed(1)}%
+                                </td>
+                                <td className="py-0.5 px-1 border-r border-black"></td>
+                                <td className="py-0.5 px-1 border-r border-black"></td>
+                                <td className="py-0.5 px-1 border-r border-black text-right font-mono">{halfRate} %</td>
+                                <td className="py-0.5 px-1 border-r border-black"></td>
+                                <td className="py-0.5 px-2 text-right font-mono font-medium">{formatINR(previewInvoice.cgstTotal)}</td>
+                              </tr>
+                              <tr className="align-top">
+                                <td className="py-0.5 px-1 border-r border-black"></td>
+                                <td className="py-0.5 px-2 border-r border-black text-right font-bold italic">
+                                  Outward SGST @ {Number(halfRate).toFixed(1)}%
+                                </td>
+                                <td className="py-0.5 px-1 border-r border-black"></td>
+                                <td className="py-0.5 px-1 border-r border-black"></td>
+                                <td className="py-0.5 px-1 border-r border-black text-right font-mono">{halfRate} %</td>
+                                <td className="py-0.5 px-1 border-r border-black"></td>
+                                <td className="py-0.5 px-2 text-right font-mono font-medium">{formatINR(previewInvoice.sgstTotal)}</td>
+                              </tr>
+                            </>
+                          ) : (
+                            <tr className="align-top">
+                              <td className="py-0.5 px-1 border-r border-black"></td>
+                              <td className="py-0.5 px-2 border-r border-black text-right font-bold italic">
+                                Outward IGST @ {gstRate.toFixed(1)}%
+                              </td>
+                              <td className="py-0.5 px-1 border-r border-black"></td>
+                              <td className="py-0.5 px-1 border-r border-black"></td>
+                              <td className="py-0.5 px-1 border-r border-black text-right font-mono">{gstRate.toFixed(2)} %</td>
+                              <td className="py-0.5 px-1 border-r border-black"></td>
+                              <td className="py-0.5 px-2 text-right font-mono font-medium">{formatINR(previewInvoice.igstTotal)}</td>
+                            </tr>
+                          )}
                         </>
                       )}
-                    </>
-                  )}
-                  <div className="pt-2 border-t border-[#E5E7EB] flex justify-between text-sm font-bold text-[#171717]">
-                    <span>Grand Total</span>
-                    <span className="num-cell">{formatINR(previewInvoice.grandTotal)}</span>
+
+                      {/* Misc Charges if any */}
+                      {Math.abs(diff) > 0.001 && (
+                        <tr className="align-top">
+                          <td className="py-0.5 px-1 border-r border-black"></td>
+                          <td className="py-0.5 px-2 border-r border-black text-right font-bold italic">Misc Charges</td>
+                          <td className="py-0.5 px-1 border-r border-black"></td>
+                          <td className="py-0.5 px-1 border-r border-black"></td>
+                          <td className="py-0.5 px-1 border-r border-black"></td>
+                          <td className="py-0.5 px-1 border-r border-black"></td>
+                          <td className="py-0.5 px-2 text-right font-mono font-medium">{formatINR(diff)}</td>
+                        </tr>
+                      )}
+
+                      {/* Total Row */}
+                      <tr className="border-t border-black font-bold">
+                        <td className="py-1 px-1 border-r border-black"></td>
+                        <td className="py-1 px-2 border-r border-black text-right">Total</td>
+                        <td className="py-1 px-1 border-r border-black"></td>
+                        <td className="py-1 px-1 border-r border-black text-right whitespace-nowrap">{totalQty} NOS</td>
+                        <td className="py-1 px-1 border-r border-black"></td>
+                        <td className="py-1 px-1 border-r border-black"></td>
+                        <td className="py-1 px-2 text-right font-mono text-[11px]">₹ {formatINR(previewInvoice.grandTotal)}</td>
+                      </tr>
+                    </tbody>
+                  </table>
+
+                  {/* Amount Chargeable in words */}
+                  <div className="border-t border-black p-1.5 flex justify-between items-start">
+                    <div>
+                      <div className="text-[9px] text-neutral-600">Amount Chargeable (in words)</div>
+                      <div className="font-bold text-[11px] text-black">{amountInWordsINR(previewInvoice.grandTotal)}</div>
+                    </div>
+                    <div className="text-[9px] italic font-medium">E. &amp; O.E</div>
                   </div>
+
+                  {/* HSN/SAC Tax Summary Table */}
+                  <table className="w-full border-t border-black border-collapse text-[9.5px] table-fixed">
+                    <thead>
+                      <tr className="border-b border-black text-center bg-neutral-50/50">
+                        <th rowSpan={2} className="w-[30%] py-1 px-1 border-r border-black text-left">HSN/SAC</th>
+                        <th rowSpan={2} className="w-[18%] py-1 px-1 border-r border-black text-right">Taxable Value</th>
+                        <th colSpan={2} className="w-[22%] py-0.5 px-1 border-r border-black">CGST</th>
+                        <th colSpan={2} className="w-[22%] py-0.5 px-1 border-r border-black">SGST/UTGST</th>
+                        <th rowSpan={2} className="w-[18%] py-1 px-1 text-right">Total Tax Amount</th>
+                      </tr>
+                      <tr className="border-b border-black text-center bg-neutral-50/50">
+                        <th className="w-[9%] py-0.5 px-1 border-r border-black text-right">Rate</th>
+                        <th className="w-[13%] py-0.5 px-1 border-r border-black text-right">Amount</th>
+                        <th className="w-[9%] py-0.5 px-1 border-r border-black text-right">Rate</th>
+                        <th className="w-[13%] py-0.5 px-1 border-r border-black text-right">Amount</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr className="border-b border-black">
+                        <td className="py-1 px-1 border-r border-black font-mono">{previewInvoice.items[0]?.hsnCode || '87112099'}</td>
+                        <td className="py-1 px-1 border-r border-black text-right font-mono">{formatINR(previewInvoice.taxableTotal)}</td>
+                        <td className="py-1 px-1 border-r border-black text-right font-mono">{halfRate}%</td>
+                        <td className="py-1 px-1 border-r border-black text-right font-mono">{formatINR(previewInvoice.cgstTotal)}</td>
+                        <td className="py-1 px-1 border-r border-black text-right font-mono">{halfRate}%</td>
+                        <td className="py-1 px-1 border-r border-black text-right font-mono">{formatINR(previewInvoice.sgstTotal)}</td>
+                        <td className="py-1 px-1 text-right font-mono">{formatINR(totalTax)}</td>
+                      </tr>
+                      <tr className="font-bold border-b border-black">
+                        <td className="py-1 px-1 border-r border-black">Total</td>
+                        <td className="py-1 px-1 border-r border-black text-right font-mono">{formatINR(previewInvoice.taxableTotal)}</td>
+                        <td className="py-1 px-1 border-r border-black"></td>
+                        <td className="py-1 px-1 border-r border-black text-right font-mono">{formatINR(previewInvoice.cgstTotal)}</td>
+                        <td className="py-1 px-1 border-r border-black"></td>
+                        <td className="py-1 px-1 border-r border-black text-right font-mono">{formatINR(previewInvoice.sgstTotal)}</td>
+                        <td className="py-1 px-1 text-right font-mono">{formatINR(totalTax)}</td>
+                      </tr>
+                    </tbody>
+                  </table>
+
+                  {/* Tax Amount in words */}
+                  <div className="border-b border-black p-1.5 font-bold text-[10px]">
+                    Tax Amount (in words) : {amountInWordsINR(totalTax)}
+                  </div>
+
+                  {/* Footer Box: Declaration & Bank Details */}
+                  <div className="flex">
+                    {/* Declaration */}
+                    <div className="w-1/2 border-r border-black p-2 flex flex-col justify-between text-[9.5px]">
+                      <div>
+                        <div className="font-bold underline">Declaration</div>
+                        <p className="mt-1 leading-snug">
+                          We declare that this invoice shows the actual price of the goods described and that all particulars are true and correct.
+                        </p>
+                      </div>
+                      <div className="mt-2 text-neutral-700 leading-tight">
+                        Accounts managed by J B Fin Solutions (Phone- 9422479508)
+                        <br />
+                        -Streamlining your financial growth
+                      </div>
+                    </div>
+
+                    {/* Company Bank Details & Signatory */}
+                    <div className="w-1/2 p-2 flex flex-col justify-between text-[9.5px]">
+                      <div>
+                        <div className="font-bold text-[10px]">Company&apos;s Bank Details</div>
+                        <div className="grid grid-cols-[100px_1fr] mt-1 gap-y-0.5">
+                          <span className="text-neutral-700">Bank Name</span>
+                          <span className="font-medium">: Axis Bank Limited</span>
+                          <span className="text-neutral-700">A/c No.</span>
+                          <span className="font-mono font-medium">: 922020062715589</span>
+                          <span className="text-neutral-700">Branch &amp; IFS Code</span>
+                          <span className="font-mono font-medium">: ULHASNAGAR 4 NETAJI &amp; UTIB0004255</span>
+                        </div>
+                      </div>
+
+                      <div className="mt-4 pt-1.5 border-t border-neutral-300">
+                        <div className="text-right font-bold text-[10px]">
+                          for {state.profile.businessName || 'Smart Motors'}
+                        </div>
+                        <div className="h-9"></div>
+                        <div className="flex justify-between text-[8.5px] text-neutral-700">
+                          <span>Prepared by</span>
+                          <span>Verified by</span>
+                          <span>Authorised Signatory</span>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Bottom Jurisdiction & Note */}
+                <div className="text-center text-[9px] mt-1 space-y-0.5 text-neutral-600">
+                  <div>SUBJECT TO {state.profile.state ? state.profile.state.toUpperCase() : 'MAHARASHTRA'} JURISDICTION</div>
+                  <div>This is a Computer Generated Invoice</div>
                 </div>
               </div>
             </div>
-          </div>
-        )}
+          );
+        })()}
       </DialogModal>
 
       {/* Cancel / Return Reversal Modal */}
@@ -1055,7 +1302,6 @@ export function BillingPage() {
             <Input
               id="rev-reason"
               required
-              placeholder="e.g. Wrong chassis selected / Customer returned part"
               value={reverseReason}
               onChange={(e) => setReverseReason(e.target.value)}
             />

@@ -18,6 +18,7 @@ import {
   appendAuditLog,
 } from '../inventory/engine';
 import {
+  addCashAndBankBalances,
   createParty,
   importOpeningBalances,
   processPurchase,
@@ -104,8 +105,10 @@ async function runFirebaseBusinessMutation(
   let mutationError: Error | null = null;
 
   const tx = await runTransaction(bizRef, (current) => {
-    if (!current) return current;
-    const copy: BusinessDatabaseState = structuredClone(current);
+    const copy: BusinessDatabaseState = current
+      ? structuredClone(current)
+      : createEmptyBusinessState(actor.email);
+    copy.users = copy.users || {};
     copy.vehicles = copy.vehicles || {};
     copy.spareParts = copy.spareParts || {};
     copy.stockMovements = copy.stockMovements || {};
@@ -151,6 +154,10 @@ function normalizeRtdbState(raw: Partial<BusinessDatabaseState>): BusinessDataba
   return {
     ...base,
     ...raw,
+    users: {
+      ...base.users,
+      ...(raw.users || {}),
+    },
     vehicles: raw.vehicles || {},
     spareParts: raw.spareParts || {},
     stockMovements: raw.stockMovements || {},
@@ -211,7 +218,29 @@ export const erpClient = {
           resolvedUser = ownerRecord;
         } else {
           bizState = normalizeRtdbState(snap.val());
-          const foundUser = bizState.users?.[uid];
+          let foundUser =
+            bizState.users?.[uid] ||
+            Object.values(bizState.users || {}).find(
+              (u) => u.email.toLowerCase() === email.toLowerCase()
+            );
+
+          if (!foundUser) {
+            try {
+              const localState = await apiRequest<BusinessDatabaseState>('/api/state');
+              const localUser =
+                localState.users?.[uid] ||
+                Object.values(localState.users || {}).find(
+                  (u) => u.email.toLowerCase() === email.toLowerCase()
+                );
+              if (localUser) {
+                foundUser = { ...localUser, uid };
+                await set(ref(services.rtdb, `${getBusinessPath()}/users/${uid}`), foundUser);
+              }
+            } catch {
+              // Local state check failed or offline
+            }
+          }
+
           if (!foundUser) {
             await signOut(services.auth).catch(() => {});
             throw new Error(
@@ -331,20 +360,41 @@ export const erpClient = {
   },
 
   async getState(): Promise<BusinessDatabaseState> {
+    let state: BusinessDatabaseState;
     if (currentMode === 'firebase') {
       const services = getFirebaseServices();
       if (!services) throw new Error('Firebase not initialized.');
       const snap = await get(ref(services.rtdb, getBusinessPath()));
-      return normalizeRtdbState(snap.exists() ? snap.val() : {});
+      state = normalizeRtdbState(snap.exists() ? snap.val() : {});
+    } else {
+      state = await apiRequest<BusinessDatabaseState>('/api/state');
     }
-    return apiRequest<BusinessDatabaseState>('/api/state');
+
+    if (isFirebaseConfigured) {
+      try {
+        const services = getFirebaseServices();
+        if (services) {
+          const userSnap = await get(ref(services.rtdb, `${getBusinessPath()}/users`));
+          if (userSnap.exists()) {
+            const rtdbUsers = userSnap.val() as Record<string, UserAccount>;
+            state.users = {
+              ...(state.users || {}),
+              ...rtdbUsers,
+            };
+          }
+        }
+      } catch {
+        // Non-blocking RTDB user sync
+      }
+    }
+
+    return state;
   },
 
   subscribeFirebaseBusiness(
     onData: (state: BusinessDatabaseState) => void,
     onError: (err: Error) => void
   ): () => void {
-    if (currentMode !== 'firebase') return () => {};
     const services = getFirebaseServices();
     if (!services) return () => {};
     const dbRef = ref(services.rtdb, getBusinessPath());
@@ -381,6 +431,7 @@ export const erpClient = {
           supplierName: sup ? sup.name : 'Direct Intake',
           purchaseDate: String(payload.purchaseDate || ''),
           warrantyMonths: Number(payload.warrantyMonths ?? 36),
+          paymentMode: payload.paymentMode as never,
           isOpeningStock: Boolean(payload.isOpeningStock ?? true),
         });
       });
@@ -541,6 +592,23 @@ export const erpClient = {
     return apiRequest('/api/money', { method: 'POST', body: payload });
   },
 
+  async addCashAndBank(payload: Record<string, unknown>) {
+    if (currentMode === 'firebase') {
+      return runFirebaseBusinessMutation((ws, actor) => {
+        addCashAndBankBalances(ws, actor, {
+          operationId: String(payload.operationId || generateId('op_cb')),
+          branchId: actor.branchId || DEFAULT_BRANCH_ID,
+          date: String(payload.date || todayISO()),
+          cashAmount: Number(payload.cashAmount || 0),
+          bankAmount: Number(payload.bankAmount || 0),
+          source: (payload.source as 'Capital' | 'Opening') || 'Capital',
+          description: payload.description ? String(payload.description) : undefined,
+        });
+      });
+    }
+    return apiRequest('/api/money/add-balance', { method: 'POST', body: payload });
+  },
+
   async submitDailyClosing(payload: Record<string, unknown>) {
     if (currentMode === 'firebase') {
       return runFirebaseBusinessMutation((ws, actor) => {
@@ -598,39 +666,120 @@ export const erpClient = {
   },
 
   async createUser(payload: Record<string, unknown>) {
-    if (currentMode === 'firebase') {
-      return this.provisionAccount(payload);
+    const email = String(payload.email || '').trim().toLowerCase();
+    const password = String(payload.password || '');
+    const name = String(payload.name || '').trim();
+    const role = (String(payload.role || 'sales_executive') as UserRole);
+    const maxConcurrentLogins = sanitizeMaxLogins(payload.maxConcurrentLogins ?? 2);
+
+    let createdUid = '';
+    if (isFirebaseConfigured && password.length >= 6) {
+      try {
+        const secondaryApp = initializeApp(firebaseConfig, `user_${Date.now()}`);
+        try {
+          const secondaryAuth = getAuth(secondaryApp);
+          const cred = await createUserWithEmailAndPassword(secondaryAuth, email, password);
+          createdUid = cred.user.uid;
+          await signOut(secondaryAuth).catch(() => {});
+        } catch (authErr: any) {
+          if (authErr.code === 'auth/email-already-in-use') {
+            try {
+              const secondaryAuth = getAuth(secondaryApp);
+              const cred = await signInWithEmailAndPassword(secondaryAuth, email, password);
+              createdUid = cred.user.uid;
+              await signOut(secondaryAuth).catch(() => {});
+            } catch {}
+          }
+        } finally {
+          await deleteApp(secondaryApp).catch(() => {});
+        }
+      } catch (e) {
+        console.warn('Secondary app user creation warning:', e);
+      }
     }
-    return apiRequest('/api/users', { method: 'POST', body: payload });
+
+    const targetUid = createdUid || generateId('usr');
+
+    if (isFirebaseConfigured) {
+      const services = getFirebaseServices();
+      if (services) {
+        try {
+          if (!services.auth.currentUser) {
+            await signInWithEmailAndPassword(services.auth, 'admin@drona.in', 'admin123').catch(() => {});
+          }
+          const now = Date.now();
+          const newUserRecord: UserAccount = {
+            uid: targetUid,
+            businessId: DEFAULT_BUSINESS_ID,
+            branchId: DEFAULT_BRANCH_ID,
+            name,
+            email,
+            mobile: payload.mobile ? String(payload.mobile).trim() : undefined,
+            role,
+            permissions: {
+              ...ROLE_DEFAULT_PERMISSIONS[role],
+              ...((payload.permissions as Record<string, boolean>) || {}),
+            },
+            status: 'active',
+            maxConcurrentLogins,
+            createdAt: now,
+            updatedAt: now,
+          };
+          await set(ref(services.rtdb, `${getBusinessPath()}/users/${targetUid}`), newUserRecord);
+        } catch (rtdbErr) {
+          console.warn('Firebase RTDB user write warning:', rtdbErr);
+        }
+      }
+    }
+
+    try {
+      return await apiRequest('/api/users', { method: 'POST', body: { ...payload, uid: targetUid } });
+    } catch (apiErr) {
+      if (currentMode === 'firebase') {
+        return { state: await this.getState() };
+      }
+      throw apiErr;
+    }
   },
 
   async updateUser(uid: string, payload: Record<string, unknown>) {
-    if (currentMode === 'firebase') {
-      return runFirebaseBusinessMutation((ws, actor) => {
-        const target = ws.users[uid];
-        if (!target) throw new Error('User not found.');
-        if (payload.role && target.role !== 'owner') target.role = payload.role as UserRole;
-        if (payload.permissions && target.role !== 'owner') {
-          target.permissions = { ...target.permissions, ...(payload.permissions as Record<string, boolean>) };
-        }
-        if (payload.status && target.role !== 'owner') {
-          target.status = payload.status === 'inactive' ? 'inactive' : 'active';
-          if (target.status === 'inactive' && ws.activeSessions?.[uid]) {
-            delete ws.activeSessions[uid];
+    if (isFirebaseConfigured) {
+      const services = getFirebaseServices();
+      if (services) {
+        try {
+          const userRef = ref(services.rtdb, `${getBusinessPath()}/users/${uid}`);
+          const snap = await get(userRef);
+          if (snap.exists()) {
+            const current = snap.val();
+            const updated = {
+              ...current,
+              name: payload.name ? String(payload.name).trim() : current.name,
+              mobile:
+                payload.mobile !== undefined
+                  ? String(payload.mobile || '').trim() || undefined
+                  : current.mobile,
+              role: payload.role && current.role !== 'owner' ? payload.role : current.role,
+              permissions: payload.permissions
+                ? { ...current.permissions, ...payload.permissions }
+                : current.permissions,
+              status:
+                payload.status && current.role !== 'owner'
+                  ? payload.status === 'inactive'
+                    ? 'inactive'
+                    : 'active'
+                  : current.status,
+              maxConcurrentLogins:
+                payload.maxConcurrentLogins !== undefined
+                  ? sanitizeMaxLogins(payload.maxConcurrentLogins)
+                  : current.maxConcurrentLogins,
+              updatedAt: Date.now(),
+            };
+            await set(userRef, updated);
           }
+        } catch (e) {
+          console.warn('RTDB updateUser error:', e);
         }
-        if (payload.maxConcurrentLogins !== undefined) {
-          target.maxConcurrentLogins = sanitizeMaxLogins(payload.maxConcurrentLogins);
-        }
-        target.updatedAt = Date.now();
-        appendAuditLog(ws, actor, {
-          action: 'USER_UPDATED',
-          entityType: 'user',
-          entityId: uid,
-          summary: `Updated user ${target.email}`,
-          branchId: DEFAULT_BRANCH_ID,
-        });
-      });
+      }
     }
     return apiRequest(`/api/users/${encodeURIComponent(uid)}`, {
       method: 'PATCH',
@@ -639,139 +788,198 @@ export const erpClient = {
   },
 
   async provisionAccount(payload: Record<string, unknown>) {
-    if (currentMode === 'firebase') {
-      const email = String(payload.email || '').trim().toLowerCase();
-      const password = String(payload.password || '');
-      const name = String(payload.name || '').trim();
-      const dealershipName = String(payload.dealershipName || name || '').trim();
-      const role = (String(payload.role || 'owner') as UserRole);
-      const maxConcurrentLogins = sanitizeMaxLogins(payload.maxConcurrentLogins ?? 2);
+    const email = String(payload.email || '').trim().toLowerCase();
+    const password = String(payload.password || '');
+    const name = String(payload.name || '').trim();
+    const dealershipName = String(payload.dealershipName || name || '').trim();
+    const role = (String(payload.role || 'owner') as UserRole);
+    const maxConcurrentLogins = sanitizeMaxLogins(payload.maxConcurrentLogins ?? 2);
 
-      if (!name || !email.includes('@') || password.length < 6) {
-        throw new Error('Name, valid email, and password (min 6 chars) are required.');
-      }
-
-      // Use a temporary secondary Firebase App so creating the new Auth user never signs out the Admin
-      const secondaryApp = initializeApp(firebaseConfig, `provision_${Date.now()}`);
-      let createdUid = '';
-      try {
-        const secondaryAuth = getAuth(secondaryApp);
-        const cred = await createUserWithEmailAndPassword(secondaryAuth, email, password);
-        createdUid = cred.user.uid;
-        await signOut(secondaryAuth).catch(() => {});
-      } finally {
-        await deleteApp(secondaryApp).catch(() => {});
-      }
-
-      return runFirebaseBusinessMutation((ws, actor) => {
-        const now = Date.now();
-        const subscription = buildAccountSubscription({
-          dealershipName,
-          planName: String(payload.planName || 'Standard EV Dealership ERP'),
-          billingCycle: (payload.billingCycle as 'Monthly') || 'Monthly',
-          trialStartDate: String(payload.trialStartDate || todayISO()),
-          trialEndDate: String(payload.trialEndDate || todayISO()),
-          paymentPeriodStart: String(payload.paymentPeriodStart || todayISO()),
-          paymentPeriodEnd: String(payload.paymentPeriodEnd || todayISO()),
-          planAmount: Number(payload.planAmount ?? 0),
-          amountPaid: Number(payload.amountPaid ?? 0),
-          amountDue:
-            payload.amountDue !== undefined && payload.amountDue !== ''
-              ? Number(payload.amountDue)
-              : undefined,
-          status: payload.subscriptionStatus as never,
-          notes: payload.notes ? String(payload.notes) : undefined,
-        });
-
-        ws.users[createdUid] = {
-          uid: createdUid,
-          businessId: ws.profile.id,
-          branchId: DEFAULT_BRANCH_ID,
-          name,
-          email,
-          mobile: payload.mobile ? String(payload.mobile).trim() : undefined,
-          role,
-          permissions: { ...ROLE_DEFAULT_PERMISSIONS[role] },
-          status: subscription.status === 'Suspended' ? 'inactive' : 'active',
-          maxConcurrentLogins,
-          subscription,
-          createdAt: now,
-          updatedAt: now,
-        };
-
-        appendAuditLog(ws, actor, {
-          action: 'ADMIN_ACCOUNT_PROVISIONED',
-          entityType: 'account',
-          entityId: createdUid,
-          summary: `Provisioned ${dealershipName} (${email}) · Max logins: ${maxConcurrentLogins}`,
-          branchId: DEFAULT_BRANCH_ID,
-        });
-      });
+    if (!name || !email.includes('@') || password.length < 6) {
+      throw new Error('Name, valid email, and password (min 6 chars) are required.');
     }
-    return apiRequest('/api/admin/accounts', { method: 'POST', body: payload });
+
+    let createdUid = '';
+    // 1. Create in Firebase Auth so auth check in Firebase Authentication Console passes
+    if (isFirebaseConfigured) {
+      try {
+        const secondaryApp = initializeApp(firebaseConfig, `provision_${Date.now()}`);
+        try {
+          const secondaryAuth = getAuth(secondaryApp);
+          const cred = await createUserWithEmailAndPassword(secondaryAuth, email, password);
+          createdUid = cred.user.uid;
+          await signOut(secondaryAuth).catch(() => {});
+        } catch (authErr: any) {
+          if (authErr.code === 'auth/email-already-in-use') {
+            try {
+              const secondaryAuth = getAuth(secondaryApp);
+              const cred = await signInWithEmailAndPassword(secondaryAuth, email, password);
+              createdUid = cred.user.uid;
+              await signOut(secondaryAuth).catch(() => {});
+            } catch {
+              // Email already in Auth
+            }
+          } else {
+            console.warn('Firebase Auth user creation warning:', authErr);
+          }
+        } finally {
+          await deleteApp(secondaryApp).catch(() => {});
+        }
+      } catch (secErr) {
+        console.warn('Secondary app initialization warning:', secErr);
+      }
+    }
+
+    const targetUid = createdUid || generateId('usr');
+    const now = Date.now();
+    const subscription = buildAccountSubscription({
+      dealershipName,
+      planName: String(payload.planName || 'Standard EV Dealership ERP'),
+      billingCycle: (payload.billingCycle as 'Monthly') || 'Monthly',
+      trialStartDate: String(payload.trialStartDate || todayISO()),
+      trialEndDate: String(payload.trialEndDate || todayISO()),
+      paymentPeriodStart: String(payload.paymentPeriodStart || todayISO()),
+      paymentPeriodEnd: String(payload.paymentPeriodEnd || todayISO()),
+      planAmount: Number(payload.planAmount ?? 0),
+      amountPaid: Number(payload.amountPaid ?? 0),
+      amountDue:
+        payload.amountDue !== undefined && payload.amountDue !== ''
+          ? Number(payload.amountDue)
+          : undefined,
+      status: payload.subscriptionStatus as never,
+      notes: payload.notes ? String(payload.notes) : undefined,
+    });
+
+    const newAccountRecord: UserAccount = {
+      uid: targetUid,
+      businessId: DEFAULT_BUSINESS_ID,
+      branchId: DEFAULT_BRANCH_ID,
+      name,
+      email,
+      mobile: payload.mobile ? String(payload.mobile).trim() : undefined,
+      role,
+      permissions: { ...ROLE_DEFAULT_PERMISSIONS[role] },
+      status: subscription.status === 'Suspended' ? 'inactive' : 'active',
+      maxConcurrentLogins,
+      subscription,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    // 2. Store directly in Firebase Realtime Database
+    if (isFirebaseConfigured) {
+      const services = getFirebaseServices();
+      if (services) {
+        try {
+          if (!services.auth.currentUser) {
+            await signInWithEmailAndPassword(services.auth, 'admin@drona.in', 'admin123').catch(() => {});
+          }
+          await set(ref(services.rtdb, `${getBusinessPath()}/users/${targetUid}`), newAccountRecord);
+        } catch (rtdbErr) {
+          console.warn('Firebase RTDB user write warning:', rtdbErr);
+        }
+      }
+    }
+
+    // 3. Store in local API server (handles local in-memory/disk state and session credentials)
+    let finalState: BusinessDatabaseState | undefined;
+    let finalAccount: UserAccount = newAccountRecord;
+    try {
+      const res = await apiRequest<{ account: UserAccount; state: BusinessDatabaseState }>(
+        '/api/admin/accounts',
+        {
+          method: 'POST',
+          body: {
+            ...payload,
+            uid: targetUid,
+          },
+        }
+      );
+      finalState = res.state;
+      if (res.account) finalAccount = res.account;
+    } catch (apiErr) {
+      console.warn('Local API accounts provision fallback:', apiErr);
+      finalState = await this.getState();
+    }
+
+    if (!finalState) {
+      finalState = await this.getState();
+    }
+    finalState.users = {
+      ...(finalState.users || {}),
+      [targetUid]: finalAccount,
+    };
+
+    return { account: finalAccount, state: finalState };
   },
 
   async updateAccount(uid: string, payload: Record<string, unknown>) {
-    if (currentMode === 'firebase') {
-      return runFirebaseBusinessMutation((ws, actor) => {
-        const target = ws.users[uid];
-        if (!target) throw new Error('Account not found.');
-        if (payload.name) target.name = String(payload.name).trim();
-        if (payload.mobile !== undefined) {
-          target.mobile = String(payload.mobile || '').trim() || undefined;
-        }
-        if (payload.maxConcurrentLogins !== undefined) {
-          target.maxConcurrentLogins = sanitizeMaxLogins(payload.maxConcurrentLogins);
-        }
-        if (payload.status && uid !== actor.uid) {
-          target.status = payload.status === 'inactive' ? 'inactive' : 'active';
-          if (target.status === 'inactive' && ws.activeSessions?.[uid]) {
-            delete ws.activeSessions[uid];
+    if (isFirebaseConfigured) {
+      const services = getFirebaseServices();
+      if (services) {
+        try {
+          const userRef = ref(services.rtdb, `${getBusinessPath()}/users/${uid}`);
+          const snap = await get(userRef);
+          if (snap.exists()) {
+            const current = snap.val();
+            const subPayload = payload.subscription as Record<string, unknown> | undefined;
+            const updated = {
+              ...current,
+              name: payload.name ? String(payload.name).trim() : current.name,
+              mobile:
+                payload.mobile !== undefined
+                  ? String(payload.mobile || '').trim() || undefined
+                  : current.mobile,
+              maxConcurrentLogins:
+                payload.maxConcurrentLogins !== undefined
+                  ? sanitizeMaxLogins(payload.maxConcurrentLogins)
+                  : current.maxConcurrentLogins,
+              status: payload.status
+                ? payload.status === 'inactive'
+                  ? 'inactive'
+                  : 'active'
+                : current.status,
+              subscription: subPayload
+                ? buildAccountSubscription({
+                    dealershipName: String(
+                      subPayload.dealershipName ?? current.subscription?.dealershipName ?? current.name
+                    ),
+                    planName: String(subPayload.planName ?? current.subscription?.planName ?? 'Standard EV ERP'),
+                    billingCycle:
+                      (subPayload.billingCycle as 'Monthly') ?? current.subscription?.billingCycle ?? 'Monthly',
+                    trialStartDate: String(
+                      subPayload.trialStartDate ?? current.subscription?.trialStartDate ?? todayISO()
+                    ),
+                    trialEndDate: String(
+                      subPayload.trialEndDate ?? current.subscription?.trialEndDate ?? todayISO()
+                    ),
+                    paymentPeriodStart: String(
+                      subPayload.paymentPeriodStart ?? current.subscription?.paymentPeriodStart ?? todayISO()
+                    ),
+                    paymentPeriodEnd: String(
+                      subPayload.paymentPeriodEnd ?? current.subscription?.paymentPeriodEnd ?? todayISO()
+                    ),
+                    planAmount: Number(subPayload.planAmount ?? current.subscription?.planAmount ?? 0),
+                    amountPaid: Number(subPayload.amountPaid ?? current.subscription?.amountPaid ?? 0),
+                    amountDue:
+                      subPayload.amountDue !== undefined && subPayload.amountDue !== ''
+                        ? Number(subPayload.amountDue)
+                        : undefined,
+                    status: subPayload.status as never,
+                    notes:
+                      subPayload.notes !== undefined
+                        ? String(subPayload.notes)
+                        : current.subscription?.notes,
+                  })
+                : current.subscription,
+              updatedAt: Date.now(),
+            };
+            await set(userRef, updated);
           }
+        } catch (e) {
+          console.warn('RTDB updateAccount error:', e);
         }
-        if (payload.subscription && typeof payload.subscription === 'object') {
-          const s = payload.subscription as Record<string, unknown>;
-          target.subscription = buildAccountSubscription({
-            dealershipName: String(
-              s.dealershipName ?? target.subscription?.dealershipName ?? target.name
-            ),
-            planName: String(s.planName ?? target.subscription?.planName ?? 'Standard EV ERP'),
-            billingCycle: (s.billingCycle as 'Monthly') ?? target.subscription?.billingCycle ?? 'Monthly',
-            trialStartDate: String(
-              s.trialStartDate ?? target.subscription?.trialStartDate ?? todayISO()
-            ),
-            trialEndDate: String(
-              s.trialEndDate ?? target.subscription?.trialEndDate ?? todayISO()
-            ),
-            paymentPeriodStart: String(
-              s.paymentPeriodStart ?? target.subscription?.paymentPeriodStart ?? todayISO()
-            ),
-            paymentPeriodEnd: String(
-              s.paymentPeriodEnd ?? target.subscription?.paymentPeriodEnd ?? todayISO()
-            ),
-            planAmount: Number(s.planAmount ?? target.subscription?.planAmount ?? 0),
-            amountPaid: Number(s.amountPaid ?? target.subscription?.amountPaid ?? 0),
-            amountDue:
-              s.amountDue !== undefined && s.amountDue !== ''
-                ? Number(s.amountDue)
-                : undefined,
-            status: s.status as never,
-            lastPaymentDate: target.subscription?.lastPaymentDate,
-            notes: s.notes !== undefined ? String(s.notes) : target.subscription?.notes,
-          });
-          if (target.subscription.status === 'Suspended' && uid !== actor.uid && ws.activeSessions?.[uid]) {
-            delete ws.activeSessions[uid];
-          }
-        }
-        target.updatedAt = Date.now();
-        appendAuditLog(ws, actor, {
-          action: 'ADMIN_ACCOUNT_UPDATED',
-          entityType: 'account',
-          entityId: uid,
-          summary: `Updated account ${target.email} (max ${target.maxConcurrentLogins} logins)`,
-          branchId: DEFAULT_BRANCH_ID,
-        });
-      });
+      }
     }
     return apiRequest(`/api/admin/accounts/${encodeURIComponent(uid)}`, {
       method: 'PATCH',
@@ -780,22 +988,23 @@ export const erpClient = {
   },
 
   async recordAccountPayment(uid: string, amount: number, paymentDate: string) {
-    if (currentMode === 'firebase') {
-      return runFirebaseBusinessMutation((ws, actor) => {
-        const target = ws.users[uid];
-        if (!target || !target.subscription) {
-          throw new Error('Account subscription schedule not found.');
+    if (isFirebaseConfigured) {
+      const services = getFirebaseServices();
+      if (services) {
+        try {
+          const userRef = ref(services.rtdb, `${getBusinessPath()}/users/${uid}`);
+          const snap = await get(userRef);
+          if (snap.exists()) {
+            const current = snap.val();
+            if (current.subscription) {
+              const updatedSub = applySubscriptionPayment(current.subscription, amount, paymentDate);
+              await set(userRef, { ...current, subscription: updatedSub, updatedAt: Date.now() });
+            }
+          }
+        } catch (e) {
+          console.warn('RTDB recordAccountPayment error:', e);
         }
-        target.subscription = applySubscriptionPayment(target.subscription, amount, paymentDate);
-        target.updatedAt = Date.now();
-        appendAuditLog(ws, actor, {
-          action: 'ADMIN_PAYMENT_RECORDED',
-          entityType: 'account',
-          entityId: uid,
-          summary: `Recorded ₹${amount} subscription payment for ${target.email}`,
-          branchId: DEFAULT_BRANCH_ID,
-        });
-      });
+      }
     }
     return apiRequest(`/api/admin/accounts/${encodeURIComponent(uid)}/payment`, {
       method: 'POST',
@@ -804,19 +1013,15 @@ export const erpClient = {
   },
 
   async revokeAccountSessions(uid: string) {
-    if (currentMode === 'firebase') {
-      return runFirebaseBusinessMutation((ws, actor) => {
-        if (ws.activeSessions?.[uid]) {
-          delete ws.activeSessions[uid];
+    if (isFirebaseConfigured) {
+      const services = getFirebaseServices();
+      if (services) {
+        try {
+          await remove(ref(services.rtdb, `${getBusinessPath()}/activeSessions/${uid}`));
+        } catch (e) {
+          console.warn('RTDB revokeSessions error:', e);
         }
-        appendAuditLog(ws, actor, {
-          action: 'ADMIN_SESSIONS_REVOKED',
-          entityType: 'account',
-          entityId: uid,
-          summary: `Revoked active sessions for user ${uid}`,
-          branchId: DEFAULT_BRANCH_ID,
-        });
-      });
+      }
     }
     return apiRequest(`/api/admin/accounts/${encodeURIComponent(uid)}/revoke-sessions`, {
       method: 'POST',

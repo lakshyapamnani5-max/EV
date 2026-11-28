@@ -86,3 +86,55 @@ export function downloadCSV(filename: string, headers: string[], rows: (string |
   document.body.removeChild(link);
   URL.revokeObjectURL(url);
 }
+
+export function amountInWordsINR(num: number): string {
+  const safe = Math.round(Number(num || 0) * 100) / 100;
+  if (!safe || safe === 0) return 'INR Zero Only';
+
+  const ones = [
+    '', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine',
+    'Ten', 'Eleven', 'Twelve', 'Thirteen', 'Fourteen', 'Fifteen', 'Sixteen',
+    'Seventeen', 'Eighteen', 'Nineteen'
+  ];
+  const tens = ['', '', 'Twenty', 'Thirty', 'Forty', 'Fifty', 'Sixty', 'Seventy', 'Eighty', 'Ninety'];
+
+  function convertTwoDigits(n: number): string {
+    if (n < 20) return ones[n];
+    const rem = n % 10;
+    return tens[Math.floor(n / 10)] + (rem ? ' ' + ones[rem] : '');
+  }
+
+  function convertThreeDigits(n: number): string {
+    const h = Math.floor(n / 100);
+    const rem = n % 100;
+    if (h && rem) return ones[h] + ' Hundred ' + convertTwoDigits(rem);
+    if (h) return ones[h] + ' Hundred';
+    return convertTwoDigits(rem);
+  }
+
+  const integerPart = Math.floor(Math.abs(safe));
+  const decimalPart = Math.round((Math.abs(safe) - integerPart) * 100);
+
+  let n = integerPart;
+  const parts: string[] = [];
+
+  const crores = Math.floor(n / 10000000);
+  n %= 10000000;
+  const lakhs = Math.floor(n / 100000);
+  n %= 100000;
+  const thousands = Math.floor(n / 1000);
+  n %= 1000;
+  const hundreds = n;
+
+  if (crores > 0) parts.push(convertThreeDigits(crores) + ' Crore');
+  if (lakhs > 0) parts.push(convertTwoDigits(lakhs) + ' Lakh');
+  if (thousands > 0) parts.push(convertTwoDigits(thousands) + ' Thousand');
+  if (hundreds > 0) parts.push(convertThreeDigits(hundreds));
+
+  let res = 'INR ' + (parts.join(' ') || 'Zero');
+  if (decimalPart > 0) {
+    res += ' and ' + convertTwoDigits(decimalPart) + ' paise';
+  }
+  res += ' Only';
+  return res.replace(/\s+/g, ' ').trim();
+}

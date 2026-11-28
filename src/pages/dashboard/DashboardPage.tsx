@@ -16,6 +16,8 @@ import {
   ArrowUpRight,
   AlertTriangle,
   ArrowRight,
+  Building2,
+  Users,
 } from 'lucide-react';
 import { useErp } from '../../contexts/ErpContext';
 import { getCashAndBankBalances, getInvestmentSummary } from '../../services/accounting/engine';
@@ -24,9 +26,42 @@ import { Button, Card, SegmentedTabs } from '../../components/ui/primitives';
 import { formatDateIN, formatINR, round2, todayISO } from '../../utils/format';
 
 export function DashboardPage() {
-  const { state, hasPermission } = useErp();
+  const { state, user, hasPermission } = useErp();
   const navigate = useNavigate();
   const [trendMode, setTrendMode] = useState<'daily' | 'monthly'>('daily');
+
+  const isAdmin = Boolean(user && (user.role === 'owner' || user.isPlatformAdmin));
+
+  const adminAccounts = useMemo(() => {
+    if (!state) return [];
+    return Object.values(state.users).sort((a, b) => b.createdAt - a.createdAt);
+  }, [state]);
+
+  const adminAccountStats = useMemo(() => {
+    if (!state) return { total: 0, active: 0, trialOrDue: 0, totalDue: 0 };
+    let active = 0;
+    let trialOrDue = 0;
+    let totalDue = 0;
+    for (const acc of Object.values(state.users)) {
+      if (acc.status === 'active') active++;
+      if (acc.subscription) {
+        totalDue = round2(totalDue + (acc.subscription.amountDue || 0));
+        if (
+          acc.subscription.status === 'Trial' ||
+          acc.subscription.status === 'Payment Due' ||
+          acc.subscription.status === 'Expired'
+        ) {
+          trialOrDue++;
+        }
+      }
+    }
+    return {
+      total: Object.keys(state.users).length,
+      active,
+      trialOrDue,
+      totalDue,
+    };
+  }, [state]);
 
   const metrics = useMemo(() => {
     if (!state) return null;
@@ -274,6 +309,10 @@ export function DashboardPage() {
           )}
           {hasPermission('money') && (
             <>
+              <Button variant="secondary" onClick={() => navigate('/money?action=add_balance')}>
+                <Plus className="h-4 w-4" />
+                <span>Add Cash / Bank</span>
+              </Button>
               <Button variant="secondary" onClick={() => navigate('/money?action=receive')}>
                 <ArrowDownLeft className="h-4 w-4 text-[#16A34A]" />
                 <span>Receive Money</span>
@@ -287,18 +326,204 @@ export function DashboardPage() {
         </div>
       </div>
 
+      {/* Platform Admin & Dealership Accounts Section */}
+      {isAdmin && (
+        <Card className="p-6 border-l-4 border-l-[#F57C00] bg-gradient-to-r from-white via-white to-orange-50/20">
+          <div className="flex flex-wrap items-center justify-between gap-4 mb-4">
+            <div className="flex items-center gap-3">
+              <div className="p-2.5 rounded-lg bg-orange-100 text-[#F57C00]">
+                <Building2 className="h-5 w-5" />
+              </div>
+              <div>
+                <div className="flex items-center gap-2">
+                  <h3 className="font-display text-base font-semibold text-[#171717]">
+                    Provisioned Dealership Accounts
+                  </h3>
+                  <span className="inline-flex items-center px-2 py-0.5 rounded text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                    Live Accounts
+                  </span>
+                </div>
+                <p className="text-xs text-[#737373] mt-0.5">
+                  Manage multi-dealership client instances, subscriptions, and concurrent login limits.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => navigate('/admin')}
+                className="gap-1.5"
+              >
+                <Users className="h-4 w-4 text-[#F57C00]" />
+                <span>Open Admin Console</span>
+                <ArrowRight className="h-3.5 w-3.5" />
+              </Button>
+            </div>
+          </div>
+
+          {/* Quick Account Metrics */}
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-4">
+            <div className="p-3.5 rounded-lg bg-[#F8FAFC] border border-[#E5E7EB]">
+              <p className="text-[11px] font-medium text-[#737373] uppercase tracking-wider">Total Dealerships</p>
+              <p className="mt-1 text-2xl font-bold text-[#171717]">{adminAccountStats.total}</p>
+              <p className="text-[11px] text-[#737373] mt-0.5">Configured accounts</p>
+            </div>
+            <div className="p-3.5 rounded-lg bg-emerald-50/50 border border-emerald-100">
+              <p className="text-[11px] font-medium text-emerald-800 uppercase tracking-wider">Active Instances</p>
+              <p className="mt-1 text-2xl font-bold text-emerald-700">{adminAccountStats.active}</p>
+              <p className="text-[11px] text-emerald-600 mt-0.5">Ready to login</p>
+            </div>
+            <div className="p-3.5 rounded-lg bg-amber-50/50 border border-amber-100">
+              <p className="text-[11px] font-medium text-amber-800 uppercase tracking-wider">Trial / Due</p>
+              <p className="mt-1 text-2xl font-bold text-amber-700">{adminAccountStats.trialOrDue}</p>
+              <p className="text-[11px] text-amber-600 mt-0.5">Attention needed</p>
+            </div>
+            <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200">
+              <p className="text-[11px] font-medium text-slate-700 uppercase tracking-wider">Total Dues</p>
+              <p className="mt-1 text-2xl font-bold text-slate-900">{formatINR(adminAccountStats.totalDue)}</p>
+              <p className="text-[11px] text-slate-500 mt-0.5">Pending collection</p>
+            </div>
+          </div>
+
+          {/* Accounts Mini-Table */}
+          <div className="border border-[#E5E7EB] rounded-lg overflow-hidden bg-white">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="bg-[#F8FAFC] border-b border-[#E5E7EB] text-[#737373] font-medium">
+                    <th className="py-2.5 px-4">Dealership / Owner</th>
+                    <th className="py-2.5 px-3">Email &amp; Contact</th>
+                    <th className="py-2.5 px-3">Subscription Plan</th>
+                    <th className="py-2.5 px-3 text-center">Logins</th>
+                    <th className="py-2.5 px-3">Status</th>
+                    <th className="py-2.5 px-3 text-right">Due / Paid</th>
+                    <th className="py-2.5 px-4 text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#F1F5F9]">
+                  {adminAccounts.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="py-6 text-center text-xs text-[#737373]">
+                        No dealership accounts provisioned yet. Click "Open Admin Console" to add accounts.
+                      </td>
+                    </tr>
+                  ) : (
+                    adminAccounts.slice(0, 5).map((acc) => {
+                      const sub = acc.subscription;
+                      const status = sub?.status || (acc.status === 'active' ? 'Active' : 'Suspended');
+                      return (
+                        <tr key={acc.uid} className="hover:bg-[#F8FAFC] transition-colors">
+                          <td className="py-2.5 px-4 font-medium text-[#171717]">
+                            <div className="font-semibold text-sm text-[#171717]">
+                              {sub?.dealershipName || acc.name}
+                            </div>
+                            <div className="text-[11px] text-[#737373]">{acc.name}</div>
+                          </td>
+                          <td className="py-2.5 px-3 text-[#525252]">
+                            <div>{acc.email}</div>
+                            {acc.mobile && <div className="text-[11px] text-[#737373]">{acc.mobile}</div>}
+                          </td>
+                          <td className="py-2.5 px-3 text-[#525252]">
+                            <span className="font-medium">{sub?.planName || 'Standard ERP'}</span>
+                            <span className="block text-[11px] text-[#737373]">{sub?.billingCycle || 'Monthly'}</span>
+                          </td>
+                          <td className="py-2.5 px-3 text-center">
+                            <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-gray-100 text-gray-700 font-mono text-[11px]">
+                              {acc.maxConcurrentLogins || 2} max
+                            </span>
+                          </td>
+                          <td className="py-2.5 px-3">
+                            <span
+                              className={`inline-flex items-center px-2 py-0.5 rounded text-[11px] font-medium ${
+                                status === 'Active'
+                                  ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                  : status === 'Trial'
+                                  ? 'bg-blue-50 text-blue-700 border border-blue-200'
+                                  : status === 'Payment Due'
+                                  ? 'bg-amber-50 text-amber-700 border border-amber-200'
+                                  : 'bg-rose-50 text-rose-700 border border-rose-200'
+                              }`}
+                            >
+                              {status}
+                            </span>
+                          </td>
+                          <td className="py-2.5 px-3 text-right">
+                            <div className="font-semibold text-[#171717]">
+                              {formatINR(sub?.amountPaid || 0)}
+                            </div>
+                            {(sub?.amountDue || 0) > 0 && (
+                              <div className="text-[11px] font-medium text-rose-600">
+                                Due: {formatINR(sub?.amountDue || 0)}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-4 text-right">
+                            <button
+                              type="button"
+                              onClick={() => navigate('/admin')}
+                              className="text-xs font-semibold text-[#F57C00] hover:underline cursor-pointer"
+                            >
+                              Manage →
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+            {adminAccounts.length > 5 && (
+              <div className="py-2 px-4 bg-[#F8FAFC] border-t border-[#E5E7EB] text-right">
+                <button
+                  type="button"
+                  onClick={() => navigate('/admin')}
+                  className="text-xs font-semibold text-[#F57C00] hover:underline cursor-pointer"
+                >
+                  View all {adminAccounts.length} dealership accounts in Admin Console →
+                </button>
+              </div>
+            )}
+          </div>
+        </Card>
+      )}
+
       {/* 9 KPI Cards in balanced 3x3 desktop grid */}
       <section aria-label="Key business metrics" className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
         {kpis.map((kpi) => (
-          <Card key={kpi.label} className="p-5">
-            <p className="text-xs font-medium text-[#737373]">{kpi.label}</p>
-            <p
-              className={`mt-2 text-2xl font-semibold tracking-tight num-cell ${
-                kpi.tone || 'text-[#171717]'
-              }`}
-            >
-              {kpi.value}
-            </p>
+          <Card key={kpi.label} className="p-5 flex flex-col justify-between">
+            <div>
+              <div className="flex items-center justify-between">
+                <p className="text-xs font-medium text-[#737373]">{kpi.label}</p>
+                {kpi.label === 'Cash in Hand' && hasPermission('money') && (
+                  <button
+                    type="button"
+                    onClick={() => navigate('/money?action=add_balance&mode=Cash')}
+                    className="text-[11px] font-semibold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 px-1.5 py-0.5 rounded cursor-pointer"
+                  >
+                    + Add Cash
+                  </button>
+                )}
+                {kpi.label === 'Bank Balance' && hasPermission('money') && (
+                  <button
+                    type="button"
+                    onClick={() => navigate('/money?action=add_balance&mode=Bank')}
+                    className="text-[11px] font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 px-1.5 py-0.5 rounded cursor-pointer"
+                  >
+                    + Add Bank
+                  </button>
+                )}
+              </div>
+              <p
+                className={`mt-2 text-2xl font-semibold tracking-tight num-cell ${
+                  kpi.tone || 'text-[#171717]'
+                }`}
+              >
+                {kpi.value}
+              </p>
+            </div>
             <p className="mt-1.5 text-xs text-[#737373]">{kpi.hint}</p>
           </Card>
         ))}

@@ -322,8 +322,8 @@ export function processSaleInvoice(
             itemType: 'vehicle',
             itemId: vehicle.id,
             name: `${vehicle.brand} ${vehicle.model} ${vehicle.variant} (${vehicle.colour})`,
-            skuOrChassis: vehicle.chassisNumber,
-            motorNumber: vehicle.motorNumber,
+            skuOrChassis: vehicle.chassisNumber || vehicle.model || vehicle.id,
+            motorNumber: vehicle.motorNumber || undefined,
             batterySerialNumber: vehicle.batterySerialNumber,
             hsnCode: vehicle.hsnCode,
             quantity: 1,
@@ -501,7 +501,7 @@ export function processSaleInvoice(
               itemType: 'vehicle',
               itemId: v.id,
               itemName: line.name,
-              skuOrChassis: v.chassisNumber,
+              skuOrChassis: v.chassisNumber || v.model || v.id,
               movementType: 'SALE',
               quantityChange: -1,
               unitCost: v.totalCost,
@@ -614,6 +614,54 @@ export function processSaleInvoice(
           operationId: input.operationId,
         });
         ws.journalEntries[je.id] = je;
+
+        // Record receipt transactions in payments for cash/bank register
+        if (paidCash > 0) {
+          const pmtId = generateId('pmt');
+          ws.payments[pmtId] = {
+            id: pmtId,
+            businessId: ws.profile.id,
+            branchId: input.branchId,
+            referenceNumber: `REC-${invoiceNumber}`,
+            date: invoice.invoiceDate,
+            category: 'Customer Payment',
+            direction: 'IN',
+            mode: 'Cash',
+            amount: paidCash,
+            partyId: customer.id,
+            partyName: customer.name,
+            description: `Payment for Invoice ${invoiceNumber} (Cash)`,
+            operationId: `op_rec_${invoice.id}_cash`,
+            status: 'active',
+            createdAt: now,
+            updatedAt: now,
+            createdBy: actor.uid,
+            updatedBy: actor.uid,
+          };
+        }
+        if (paidBank > 0) {
+          const pmtId = generateId('pmt');
+          ws.payments[pmtId] = {
+            id: pmtId,
+            businessId: ws.profile.id,
+            branchId: input.branchId,
+            referenceNumber: `REC-${invoiceNumber}`,
+            date: invoice.invoiceDate,
+            category: 'Customer Payment',
+            direction: 'IN',
+            mode: input.paymentMethod === 'UPI' ? 'UPI' : 'Bank',
+            amount: paidBank,
+            partyId: customer.id,
+            partyName: customer.name,
+            description: `Payment for Invoice ${invoiceNumber} (${input.paymentMethod})`,
+            operationId: `op_rec_${invoice.id}_bank`,
+            status: 'active',
+            createdAt: now,
+            updatedAt: now,
+            createdBy: actor.uid,
+            updatedBy: actor.uid,
+          };
+        }
 
         appendAuditLog(ws, actor, {
           action: 'INVOICE_FINALIZED',
@@ -758,6 +806,13 @@ export function reverseSaleInvoice(
         sourceId: inv.id,
       });
       ws.journalEntries[revJe.id] = revJe;
+    }
+
+    // Void associated payment transactions from payments register
+    for (const [pmtId, pmt] of Object.entries(ws.payments)) {
+      if (pmt.referenceNumber === `REC-${inv.invoiceNumber}`) {
+        delete ws.payments[pmtId];
+      }
     }
 
     appendAuditLog(ws, actor, {
@@ -1065,6 +1120,54 @@ export function processPurchase(
         });
         ws.journalEntries[je.id] = je;
 
+        // Record payout transactions in payments for cash/bank register
+        if (paidCash > 0) {
+          const pmtId = generateId('pmt');
+          ws.payments[pmtId] = {
+            id: pmtId,
+            businessId: ws.profile.id,
+            branchId: input.branchId,
+            referenceNumber: `PAY-${purchaseNumber}`,
+            date: purchase.purchaseDate,
+            category: 'Supplier Payment',
+            direction: 'OUT',
+            mode: 'Cash',
+            amount: paidCash,
+            partyId: supplier.id,
+            partyName: supplier.name,
+            description: `Payment for Purchase ${purchaseNumber} (Cash)`,
+            operationId: `op_pay_${purchase.id}_cash`,
+            status: 'active',
+            createdAt: now,
+            updatedAt: now,
+            createdBy: actor.uid,
+            updatedBy: actor.uid,
+          };
+        }
+        if (paidBank > 0) {
+          const pmtId = generateId('pmt');
+          ws.payments[pmtId] = {
+            id: pmtId,
+            businessId: ws.profile.id,
+            branchId: input.branchId,
+            referenceNumber: `PAY-${purchaseNumber}`,
+            date: purchase.purchaseDate,
+            category: 'Supplier Payment',
+            direction: 'OUT',
+            mode: input.paymentMethod === 'UPI' ? 'UPI' : 'Bank',
+            amount: paidBank,
+            partyId: supplier.id,
+            partyName: supplier.name,
+            description: `Payment for Purchase ${purchaseNumber} (${input.paymentMethod})`,
+            operationId: `op_pay_${purchase.id}_bank`,
+            status: 'active',
+            createdAt: now,
+            updatedAt: now,
+            createdBy: actor.uid,
+            updatedBy: actor.uid,
+          };
+        }
+
         appendAuditLog(ws, actor, {
           action: 'PURCHASE_FINALIZED',
           entityType: 'purchase',
@@ -1102,11 +1205,31 @@ export function returnPurchase(
           throw new Error(`Cannot return purchase: insufficient stock for ${line.name}.`);
         }
       } else if (line.itemType === 'vehicle' && line.vehicleDetails) {
-        const normChassis = normalizeIdentifier(line.vehicleDetails.chassisNumber);
-        const vehId = ws.indexes.chassisToVehicleId[normChassis];
-        const v = vehId ? ws.vehicles[vehId] : undefined;
+        const normChassis = line.vehicleDetails.chassisNumber
+          ? normalizeIdentifier(line.vehicleDetails.chassisNumber)
+          : '';
+        const normBat = line.vehicleDetails.batterySerialNumber
+          ? normalizeIdentifier(line.vehicleDetails.batterySerialNumber)
+          : '';
+        const vehId = normChassis ? ws.indexes.chassisToVehicleId[normChassis] : undefined;
+        const v = vehId
+          ? ws.vehicles[vehId]
+          : normBat
+          ? Object.values(ws.vehicles).find(
+              (x) =>
+                x.batterySerialNumber &&
+                normalizeIdentifier(x.batterySerialNumber) === normBat &&
+                x.status === 'Available'
+            )
+          : Object.values(ws.vehicles).find(
+              (x) =>
+                x.model === line.vehicleDetails!.model &&
+                x.status === 'Available'
+            );
         if (!v || v.status !== 'Available') {
-          throw new Error(`Cannot return purchase: vehicle ${normChassis} is no longer Available.`);
+          throw new Error(
+            `Cannot return purchase: vehicle ${normChassis || line.vehicleDetails.model} is no longer Available.`
+          );
         }
       }
     }
@@ -1143,11 +1266,30 @@ export function returnPurchase(
           status: 'active',
         };
       } else if (line.itemType === 'vehicle' && line.vehicleDetails) {
-        const normChassis = normalizeIdentifier(line.vehicleDetails.chassisNumber);
-        const vehId = ws.indexes.chassisToVehicleId[normChassis];
-        const v = ws.vehicles[vehId];
-        v.status = 'Returned';
-        v.updatedAt = now;
+        const normChassis = line.vehicleDetails.chassisNumber
+          ? normalizeIdentifier(line.vehicleDetails.chassisNumber)
+          : '';
+        const normBat = line.vehicleDetails.batterySerialNumber
+          ? normalizeIdentifier(line.vehicleDetails.batterySerialNumber)
+          : '';
+        const vehId = normChassis ? ws.indexes.chassisToVehicleId[normChassis] : undefined;
+        const v = vehId
+          ? ws.vehicles[vehId]
+          : normBat
+          ? Object.values(ws.vehicles).find(
+              (x) =>
+                x.batterySerialNumber &&
+                normalizeIdentifier(x.batterySerialNumber) === normBat
+            )
+          : Object.values(ws.vehicles).find(
+              (x) =>
+                x.model === line.vehicleDetails!.model &&
+                x.status === 'Available'
+            );
+        if (v) {
+          v.status = 'Returned';
+          v.updatedAt = now;
+        }
       }
     }
 
@@ -1179,6 +1321,13 @@ export function returnPurchase(
         sourceId: pur.id,
       });
       ws.journalEntries[revJe.id] = revJe;
+    }
+
+    // Void associated payout transactions from payments register
+    for (const [pmtId, pmt] of Object.entries(ws.payments)) {
+      if (pmt.referenceNumber === `PAY-${pur.purchaseNumber}`) {
+        delete ws.payments[pmtId];
+      }
     }
 
     appendAuditLog(ws, actor, {
@@ -1572,9 +1721,9 @@ export interface OpeningBalanceImportPayload {
     model: string;
     variant: string;
     colour: string;
-    chassisNumber: string;
-    motorNumber: string;
-    batterySerialNumber: string;
+    chassisNumber?: string;
+    motorNumber?: string;
+    batterySerialNumber?: string;
     purchaseCost: number;
     sellingPrice: number;
   }>;
@@ -1701,4 +1850,115 @@ export function importOpeningBalances(
   });
 
   return result;
+}
+
+export interface AddCashAndBankInput {
+  operationId?: string;
+  branchId: string;
+  date: string;
+  cashAmount: number;
+  bankAmount: number;
+  source?: 'Capital' | 'Opening' | 'Deposit';
+  description?: string;
+}
+
+/**
+ * Adds cash in hand and/or bank account balances directly with a balanced double-entry
+ * journal against Capital Introduced or Opening Equity, and posts to the payments register.
+ */
+export function addCashAndBankBalances(
+  state: BusinessDatabaseState,
+  actor: Pick<UserAccount, 'uid' | 'name' | 'role'>,
+  input: AddCashAndBankInput
+): { cashAdded: number; bankAdded: number; deduplicated: boolean } {
+  const opId = input.operationId || generateId('op_cb');
+  const { result, deduplicated } = runAtomicOperation(state, opId, (ws) => {
+    const cash = round2(Math.max(0, Number(input.cashAmount || 0)));
+    const bank = round2(Math.max(0, Number(input.bankAmount || 0)));
+    const total = round2(cash + bank);
+
+    if (total <= 0) {
+      throw new Error('Please enter a cash amount or bank amount greater than zero.');
+    }
+
+    const date = input.date || todayISO();
+    const equityCode = input.source === 'Opening' ? '3003' : '3001';
+    const lines = [];
+    if (cash > 0) lines.push(buildJournalLine('1001', cash, 0));
+    if (bank > 0) lines.push(buildJournalLine('1002', bank, 0));
+    lines.push(buildJournalLine(equityCode, 0, total));
+
+    const narration =
+      input.description?.trim() ||
+      `Add Balance: Cash ₹${cash.toLocaleString('en-IN')}, Bank ₹${bank.toLocaleString('en-IN')} (${input.source || 'Capital Introduced'})`;
+
+    const je = createBalancedJournalEntry({
+      businessId: ws.profile.id,
+      branchId: input.branchId,
+      date,
+      sourceType: input.source === 'Opening' ? 'OPENING' : 'PAYMENT',
+      sourceId: opId,
+      narration,
+      lines,
+      actorUid: actor.uid,
+      operationId: opId,
+    });
+    ws.journalEntries[je.id] = je;
+
+    const now = Date.now();
+    if (cash > 0) {
+      const payId = generateId('pmt');
+      ws.payments[payId] = {
+        id: payId,
+        businessId: ws.profile.id,
+        branchId: input.branchId,
+        referenceNumber: `REC-CASH-${now.toString().slice(-4)}`,
+        date,
+        category: input.source === 'Opening' ? 'Other Receipt' : 'Capital Introduced',
+        direction: 'IN',
+        mode: 'Cash',
+        amount: cash,
+        description: input.description?.trim() || 'Cash balance added to dealership counter',
+        operationId: `${opId}_cash`,
+        status: 'active',
+        createdAt: now,
+        updatedAt: now,
+        createdBy: actor.uid,
+        updatedBy: actor.uid,
+      };
+    }
+    if (bank > 0) {
+      const payId = generateId('pmt');
+      ws.payments[payId] = {
+        id: payId,
+        businessId: ws.profile.id,
+        branchId: input.branchId,
+        referenceNumber: `REC-BANK-${now.toString().slice(-4)}`,
+        date,
+        category: input.source === 'Opening' ? 'Other Receipt' : 'Capital Introduced',
+        direction: 'IN',
+        mode: 'Bank',
+        amount: bank,
+        description: input.description?.trim() || 'Bank balance added to dealership account',
+        operationId: `${opId}_bank`,
+        status: 'active',
+        createdAt: now,
+        updatedAt: now,
+        createdBy: actor.uid,
+        updatedBy: actor.uid,
+      };
+    }
+
+    appendAuditLog(ws, actor, {
+      action: 'MONEY_TRANSACTION',
+      entityType: 'payment',
+      entityId: opId,
+      summary: `Added balances — Cash: ₹${cash}, Bank: ₹${bank} (${input.source || 'Capital'})`,
+      branchId: input.branchId,
+    });
+
+    return { result: { cashAdded: cash, bankAdded: bank }, resultId: opId };
+  });
+
+  return { ...result, deduplicated };
 }

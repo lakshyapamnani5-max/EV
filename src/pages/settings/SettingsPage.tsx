@@ -648,7 +648,6 @@ export function SettingsPage() {
                 rows={4}
                 value={csvText}
                 onChange={(e) => setCsvText(e.target.value)}
-                placeholder="Rear Brake Shoe Kit,BRK-SHOE-01,Brakes,Bosch EV,87141090,18,Set,320,520,15,5"
                 className="w-full rounded-lg border border-[#E5E7EB] p-3 text-xs font-mono focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F57C00]/30"
               />
               <div className="mt-2">

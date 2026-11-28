@@ -1,0 +1,303 @@
+{
+  "state": {
+    "profile": {
+      "id": "biz_voltedge_main",
+      "businessName": "Drona EV Motors",
+      "address": "Plot 42, Auto Corridor, Baner Road, Pune, Maharashtra 411045",
+      "mobile": "+91 98201 12233",
+      "email": "admin@drona.in",
+      "gstin": "27AABCV4821K1Z5",
+      "state": "Maharashtra",
+      "stateCode": "27",
+      "updatedAt": 1795863279362,
+      "updatedBy": "usr_owner_01"
+    },
+    "settings": {
+      "financialYear": "2026-27",
+      "currency": "INR",
+      "gstInvoicePrefix": "DR-GST-2627",
+      "nonGstInvoicePrefix": "DR-NG-2627",
+      "purchasePrefix": "DR-PUR-2627",
+      "defaultVehicleGstRate": 5,
+      "defaultSpareGstRate": 18,
+      "nextGstInvoiceNumber": 101,
+      "nextNonGstInvoiceNumber": 1,
+      "nextPurchaseNumber": 1,
+      "allowNegativeStock": false,
+      "updatedAt": 1795863279362
+    },
+    "branches": {
+      "br_main_showroom": {
+        "id": "br_main_showroom",
+        "businessId": "biz_voltedge_main",
+        "branchName": "Pune Main Showroom",
+        "address": "Plot 42, Auto Corridor, Baner Road, Pune 411045",
+        "contactNumber": "+91 98201 12233",
+        "gstin": "27AABCV4821K1Z5",
+        "state": "Maharashtra",
+        "stateCode": "27",
+        "isPrimary": true,
+        "status": "active",
+        "createdAt": 1795863279362,
+        "updatedAt": 1795863279362
+      }
+    },
+    "users": {
+      "usr_owner_01": {
+        "uid": "usr_owner_01",
+        "businessId": "biz_voltedge_main",
+        "branchId": "br_main_showroom",
+        "name": "Admin",
+        "email": "admin@drona.in",
+        "mobile": "9820112233",
+        "role": "owner",
+        "permissions": {
+          "dashboard": true,
+          "billing": true,
+          "stock": true,
+          "purchases": true,
+          "parties": true,
+          "money": true,
+          "reports": true,
+          "settings": true
+        },
+        "status": "active",
+        "maxConcurrentLogins": 5,
+        "isPlatformAdmin": true,
+        "subscription": {
+          "dealershipName": "Drona EV Motors",
+          "planName": "Enterprise Dealership ERP",
+          "billingCycle": "Yearly",
+          "trialStartDate": "2026-10-14",
+          "trialEndDate": "2026-10-28",
+          "paymentPeriodStart": "2026-10-29",
+          "paymentPeriodEnd": "2027-10-29",
+          "planAmount": 24000,
+          "amountPaid": 24000,
+          "amountDue": 0,
+          "status": "Active",
+          "lastPaymentDate": "2026-10-29",
+          "notes": "Super Admin Account"
+        },
+        "createdAt": 1795863279362,
+        "updatedAt": 1795863279362,
+        "lastLoginAt": 1795864987689
+      },
+      "usr_mx0b66i3_xhm64e": {
+        "uid": "usr_mx0b66i3_xhm64e",
+        "businessId": "biz_voltedge_main",
+        "branchId": "br_main_showroom",
+        "name": "Amit Patel",
+        "email": "amit@patel-ev.in",
+        "role": "owner",
+        "permissions": {
+          "dashboard": true,
+          "billing": true,
+          "stock": true,
+          "purchases": true,
+          "parties": true,
+          "money": true,
+          "reports": true,
+          "settings": true
+        },
+        "status": "active",
+        "maxConcurrentLogins": 2,
+        "subscription": {
+          "dealershipName": "Test Dealership Pune",
+          "planName": "Standard EV Dealership ERP",
+          "billingCycle": "Monthly",
+          "trialStartDate": "2026-11-28",
+          "trialEndDate": "2026-11-28",
+          "paymentPeriodStart": "2026-11-28",
+          "paymentPeriodEnd": "2026-11-28",
+          "planAmount": 3000,
+          "amountPaid": 3000,
+          "amountDue": 0,
+          "status": "Active",
+          "lastPaymentDate": "2026-11-28"
+        },
+        "createdAt": 1795864191339,
+        "updatedAt": 1795864191339
+      },
+      "usr_mx0bn8z5_ezkafj": {
+        "uid": "usr_mx0bn8z5_ezkafj",
+        "businessId": "biz_voltedge_main",
+        "branchId": "br_main_showroom",
+        "name": "Vikas Gupta",
+        "email": "vikas@apex-ev.in",
+        "mobile": "9822334455",
+        "role": "owner",
+        "permissions": {
+          "dashboard": true,
+          "billing": true,
+          "stock": true,
+          "purchases": true,
+          "parties": true,
+          "money": true,
+          "reports": true,
+          "settings": true
+        },
+        "status": "active",
+        "maxConcurrentLogins": 3,
+        "subscription": {
+          "dealershipName": "Apex Green Motors",
+          "planName": "Enterprise EV Dealership ERP",
+          "billingCycle": "Monthly",
+          "trialStartDate": "2026-11-28",
+          "trialEndDate": "2026-12-12",
+          "paymentPeriodStart": "2026-11-28",
+          "paymentPeriodEnd": "2026-12-28",
+          "planAmount": 3499,
+          "amountPaid": 3499,
+          "amountDue": 0,
+          "status": "Active",
+          "lastPaymentDate": "2026-11-28"
+        },
+        "createdAt": 1795864987697,
+        "updatedAt": 1795864987697
+      },
+      "vS657z3iUCaHHhgZ7LiAwLyw3aw2": {
+        "uid": "vS657z3iUCaHHhgZ7LiAwLyw3aw2",
+        "businessId": "biz_voltedge_main",
+        "branchId": "br_main_showroom",
+        "name": "Minaish Kukreja",
+        "email": "smartmotors@drona.com",
+        "mobile": "965768386",
+        "role": "owner",
+        "permissions": {
+          "dashboard": true,
+          "billing": true,
+          "stock": true,
+          "purchases": true,
+          "parties": true,
+          "money": true,
+          "reports": true,
+          "settings": true
+        },
+        "status": "active",
+        "maxConcurrentLogins": 2,
+        "subscription": {
+          "dealershipName": "smartmotors",
+          "planName": "Standard EV Dealership ERP",
+          "billingCycle": "Monthly",
+          "trialStartDate": "2026-11-28",
+          "trialEndDate": "2026-12-12",
+          "paymentPeriodStart": "2026-12-13",
+          "paymentPeriodEnd": "2027-01-12",
+          "planAmount": 2500,
+          "amountPaid": 0,
+          "amountDue": 2500,
+          "status": "Trial"
+        },
+        "createdAt": 1795865085500,
+        "updatedAt": 1795865085500
+      }
+    },
+    "vehicles": {},
+    "spareParts": {},
+    "stockMovements": {},
+    "parties": {},
+    "partyLedgers": {},
+    "purchases": {},
+    "sales": {},
+    "payments": {},
+    "journalEntries": {},
+    "dailyClosings": {},
+    "notifications": {},
+    "auditLogs": {
+      "aud_mx0b66j5_66f7uk": {
+        "id": "aud_mx0b66j5_66f7uk",
+        "businessId": "biz_voltedge_main",
+        "branchId": "br_main_showroom",
+        "action": "ADMIN_ACCOUNT_PROVISIONED",
+        "entityType": "account",
+        "entityId": "usr_mx0b66i3_xhm64e",
+        "actorUid": "usr_owner_01",
+        "actorName": "Admin",
+        "actorRole": "owner",
+        "summary": "Provisioned Test Dealership Pune (amit@patel-ev.in) · Max logins: 2 · Due: ₹0",
+        "createdAt": 1795864191377
+      },
+      "aud_mx0bn908_bdyluq": {
+        "id": "aud_mx0bn908_bdyluq",
+        "businessId": "biz_voltedge_main",
+        "branchId": "br_main_showroom",
+        "action": "ADMIN_ACCOUNT_PROVISIONED",
+        "entityType": "account",
+        "entityId": "usr_mx0bn8z5_ezkafj",
+        "actorUid": "usr_owner_01",
+        "actorName": "Admin",
+        "actorRole": "owner",
+        "summary": "Provisioned Apex Green Motors (vikas@apex-ev.in) · Max logins: 3 · Due: ₹0",
+        "createdAt": 1795864987736
+      },
+      "aud_mx0bpcjr_jq9pfc": {
+        "id": "aud_mx0bpcjr_jq9pfc",
+        "businessId": "biz_voltedge_main",
+        "branchId": "br_main_showroom",
+        "action": "ADMIN_ACCOUNT_PROVISIONED",
+        "entityType": "account",
+        "entityId": "vS657z3iUCaHHhgZ7LiAwLyw3aw2",
+        "actorUid": "usr_owner_01",
+        "actorName": "Admin",
+        "actorRole": "owner",
+        "summary": "Provisioned smartmotors (smartmotors@drona.com) · Max logins: 2 · Due: ₹2500",
+        "createdAt": 1795865085639
+      }
+    },
+    "activeSessions": {
+      "usr_owner_01": {
+        "sess_mx0b66hu_egyht2": {
+          "sessionId": "sess_mx0b66hu_egyht2",
+          "uid": "usr_owner_01",
+          "deviceLabel": "Web Device",
+          "createdAt": 1795864191331,
+          "lastSeenAt": 1795864191339
+        },
+        "sess_mx0bmqyi_zj7p37": {
+          "sessionId": "sess_mx0bmqyi_zj7p37",
+          "uid": "usr_owner_01",
+          "deviceLabel": "Web Device",
+          "createdAt": 1795864964346,
+          "lastSeenAt": 1795864964353
+        },
+        "sess_mx0bn8yx_806a6m": {
+          "sessionId": "sess_mx0bn8yx_806a6m",
+          "uid": "usr_owner_01",
+          "deviceLabel": "Web Device",
+          "createdAt": 1795864987689,
+          "lastSeenAt": 1795864987740
+        }
+      }
+    },
+    "indexes": {
+      "chassisToVehicleId": {},
+      "motorToVehicleId": {},
+      "skuToSparePartId": {},
+      "operationIds": {}
+    },
+    "isDemoData": false
+  },
+  "credentials": {
+    "admin@drona.in": {
+      "uid": "usr_owner_01",
+      "salt": "06851729b81eca9416092910d1493a6f",
+      "hash": "943bc1c2597d6878ac7a55f42834c6622d86610516edb4cc11239cb1e6a0f07a53413ab74113748dd18ba0bc773ca5750d5a4ee19b4935a2169c86f12644cd15"
+    },
+    "amit@patel-ev.in": {
+      "uid": "usr_mx0b66i3_xhm64e",
+      "salt": "5892fbc184090b27810fd38e23eab526",
+      "hash": "00bd19096602d84be5223afcfba20d269f3e863327a210fc893ca52af18bfe609d1dcb5fd1d9827c86de3f3ee1ea3e9dff57ac4d6bc634a988725cd7b44b4fdd"
+    },
+    "vikas@apex-ev.in": {
+      "uid": "usr_mx0bn8z5_ezkafj",
+      "salt": "18c847604d55d737b969fddffe9c4699",
+      "hash": "f2892e932fdfd3e5348e3140bad39608b55b3ad1df4a4a603fad0ad3581f28b3bd060f65b7ef12f4ed27095b73e68962fd07134054f7cd9abb21c7feac981937"
+    },
+    "smartmotors@drona.com": {
+      "uid": "vS657z3iUCaHHhgZ7LiAwLyw3aw2",
+      "salt": "42fd4e177e7f655ceac42158d721b7c0",
+      "hash": "594eb4ab9b420a535cc823a25f9f4ed2967bf9b83da06d98c4976e0b4e206dca0797afb9978ad111318a927fc981400ec2c04a20274d71c5f0b9f4f6fa811230"
+    }
+  }
+}

@@ -46,7 +46,7 @@ export function PurchasesPage() {
   const [invoiceRef, setInvoiceRef] = useState('');
   const [transportCharges, setTransportCharges] = useState('0');
   const [otherCharges, setOtherCharges] = useState('0');
-  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('Credit');
+  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('Cash');
   const [paidCash, setPaidCash] = useState('0');
   const [paidBank, setPaidBank] = useState('0');
   const [notes, setNotes] = useState('');
@@ -360,7 +360,6 @@ export function PurchasesPage() {
                 <Label htmlFor="pur-ref">Supplier Bill No. (Optional)</Label>
                 <Input
                   id="pur-ref"
-                  placeholder="e.g. SUP-2026-441"
                   value={invoiceRef}
                   onChange={(e) => setInvoiceRef(e.target.value)}
                 />
@@ -559,10 +558,9 @@ export function PurchasesPage() {
                               />
                             </div>
                             <div>
-                              <Label>Chassis No. (Unique)</Label>
+                              <Label>Chassis No. (Optional)</Label>
                               <Input
                                 className="font-mono uppercase"
-                                placeholder="MD9..."
                                 value={line.vehicleDetails.chassisNumber}
                                 onChange={(e) =>
                                   setLines((prev) =>
@@ -582,10 +580,9 @@ export function PurchasesPage() {
                               />
                             </div>
                             <div>
-                              <Label>Motor No. (Unique)</Label>
+                              <Label>Motor No. (Optional)</Label>
                               <Input
                                 className="font-mono uppercase"
-                                placeholder="MTR..."
                                 value={line.vehicleDetails.motorNumber}
                                 onChange={(e) =>
                                   setLines((prev) =>
@@ -605,10 +602,9 @@ export function PurchasesPage() {
                               />
                             </div>
                             <div>
-                              <Label>Battery Serial</Label>
+                              <Label>Battery Serial (Optional)</Label>
                               <Input
                                 className="font-mono uppercase"
-                                placeholder="BAT..."
                                 value={line.vehicleDetails.batterySerialNumber}
                                 onChange={(e) =>
                                   setLines((prev) =>
@@ -749,11 +745,11 @@ export function PurchasesPage() {
                   value={paymentMethod}
                   onChange={(e) => setPaymentMethod(e.target.value as PaymentMethod)}
                 >
-                  <option value="Credit">Credit (Pay Later)</option>
-                  <option value="Bank">Bank Transfer</option>
-                  <option value="UPI">UPI</option>
-                  <option value="Cash">Cash</option>
-                  <option value="Partial">Partial Payment</option>
+                  <option value="Cash">Cash (Decreases Cash in Hand)</option>
+                  <option value="Bank">Bank Transfer (Decreases Bank Balance)</option>
+                  <option value="UPI">UPI (Decreases Bank Balance)</option>
+                  <option value="Credit">Credit (Pay Later / Supplier Due)</option>
+                  <option value="Partial">Partial Payment (Split Cash &amp; Bank)</option>
                 </Select>
               </div>
 
@@ -786,7 +782,6 @@ export function PurchasesPage() {
                 <Label htmlFor="pur-notes">Notes</Label>
                 <Input
                   id="pur-notes"
-                  placeholder="Optional reference note"
                   value={notes}
                   onChange={(e) => setNotes(e.target.value)}
                 />
@@ -828,7 +823,6 @@ export function PurchasesPage() {
             <Input
               id="ret-reason"
               required
-              placeholder="e.g. Defective batch returned to supplier"
               value={returnReason}
               onChange={(e) => setReturnReason(e.target.value)}
             />

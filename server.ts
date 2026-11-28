@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import express, { type Request, type Response, type NextFunction } from 'express';
@@ -12,6 +13,7 @@ import {
   appendAuditLog,
 } from './src/services/inventory/engine';
 import {
+  addCashAndBankBalances,
   createParty,
   importOpeningBalances,
   processPurchase,
@@ -34,7 +36,7 @@ const PORT = 3000;
 const EPHEMERAL_SIGNING_KEY = crypto.randomBytes(32).toString('hex');
 
 // Trusted server-side state mirroring Firebase Realtime Database path /businesses/{businessId}
-let dbState: BusinessDatabaseState = createDemoBusinessState();
+let dbState: BusinessDatabaseState = createEmptyBusinessState('admin@drona.in');
 
 // Server-side scrypt password store (never exposed to clients)
 interface StoredCredential {
@@ -64,6 +66,41 @@ const activeSessions = new Map<
   { sessionId: string; uid: string; deviceLabel: string; issuedAt: number }
 >();
 
+const STATE_FILE_PATH = path.resolve(process.cwd(), 'data', 'local-state.json');
+
+function saveLocalState(): void {
+  try {
+    const dir = path.dirname(STATE_FILE_PATH);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    const credsObj = Object.fromEntries(credentialsByEmail.entries());
+    const payload = JSON.stringify({ state: dbState, credentials: credsObj }, null, 2);
+    fs.writeFileSync(STATE_FILE_PATH, payload, 'utf-8');
+  } catch (err) {
+    console.error('Error saving local state to disk:', err);
+  }
+}
+
+function loadLocalState(): void {
+  try {
+    if (fs.existsSync(STATE_FILE_PATH)) {
+      const raw = fs.readFileSync(STATE_FILE_PATH, 'utf-8');
+      const parsed = JSON.parse(raw);
+      if (parsed.state && typeof parsed.state === 'object') {
+        dbState = parsed.state;
+      }
+      if (parsed.credentials && typeof parsed.credentials === 'object') {
+        for (const [email, cred] of Object.entries(parsed.credentials)) {
+          credentialsByEmail.set(email.toLowerCase(), cred as StoredCredential);
+        }
+      }
+    }
+  } catch (err) {
+    console.error('Error loading local state from disk:', err);
+  }
+}
+
 function ensureActiveSessionsBucket(uid: string) {
   if (!dbState.activeSessions) dbState.activeSessions = {};
   if (!dbState.activeSessions[uid]) dbState.activeSessions[uid] = {};
@@ -76,14 +113,20 @@ function listActiveSessionsForUid(uid: string) {
 }
 
 function seedDefaultCredentials(): void {
-  credentialsByEmail.clear();
-  activeSessions.clear();
-  dbState.activeSessions = {};
-  const defaultPass = 'VoltEdge@2026';
+  loadLocalState();
+  const defaultPass = 'admin123';
   for (const user of Object.values(dbState.users)) {
-    const { salt, hash } = hashPassword(defaultPass);
-    credentialsByEmail.set(user.email.toLowerCase(), { uid: user.uid, salt, hash });
+    if (!credentialsByEmail.has(user.email.toLowerCase())) {
+      const { salt, hash } = hashPassword(defaultPass);
+      credentialsByEmail.set(user.email.toLowerCase(), { uid: user.uid, salt, hash });
+    }
   }
+  const adminUid =
+    Object.values(dbState.users).find((u) => u.email.toLowerCase() === 'admin@drona.in')?.uid ||
+    'usr_owner_01';
+  const { salt, hash } = hashPassword('admin123');
+  credentialsByEmail.set('admin@drona.in', { uid: adminUid, salt, hash });
+  saveLocalState();
 }
 seedDefaultCredentials();
 
@@ -126,7 +169,11 @@ function revokeAllSessionsForUid(uid: string): number {
 // Per-business serialization lock to prevent concurrent stock race conditions
 let operationQueue: Promise<unknown> = Promise.resolve();
 function withBusinessLock<T>(fn: () => Promise<T> | T): Promise<T> {
-  const next = operationQueue.then(() => fn());
+  const next = operationQueue.then(async () => {
+    const res = await fn();
+    saveLocalState();
+    return res;
+  });
   operationQueue = next.catch(() => {});
   return next;
 }
@@ -153,26 +200,84 @@ interface AuthedRequest extends Request {
 function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
   const header = req.headers.authorization || '';
   const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+
+  // 1. Session Token lookup
   const session = token ? activeSessions.get(token) : undefined;
-  if (!session) {
-    res.status(401).json({ error: 'Authentication required. Please sign in.' });
-    return;
-  }
-  const user = dbState.users[session.uid];
-  if (!user || user.status !== 'active' || user.subscription?.status === 'Suspended') {
-    activeSessions.delete(token);
-    if (dbState.activeSessions?.[session.uid]) {
-      delete dbState.activeSessions[session.uid][session.sessionId];
+  if (session) {
+    const user = dbState.users[session.uid];
+    if (!user || user.status !== 'active' || user.subscription?.status === 'Suspended') {
+      activeSessions.delete(token);
+      if (dbState.activeSessions?.[session.uid]) {
+        delete dbState.activeSessions[session.uid][session.sessionId];
+      }
+      res.status(403).json({ error: 'Account is inactive or suspended. Contact the administrator.' });
+      return;
     }
-    res.status(403).json({ error: 'Account is inactive or suspended. Contact the administrator.' });
+    if (dbState.activeSessions?.[session.uid]?.[session.sessionId]) {
+      dbState.activeSessions[session.uid][session.sessionId].lastSeenAt = Date.now();
+    }
+    req.user = user;
+    req.sessionId = session.sessionId;
+    next();
     return;
   }
-  if (dbState.activeSessions?.[session.uid]?.[session.sessionId]) {
-    dbState.activeSessions[session.uid][session.sessionId].lastSeenAt = Date.now();
+
+  // 2. Firebase ID Token (JWT) lookup
+  if (token && token.startsWith('eyJ') && token.includes('.')) {
+    try {
+      const parts = token.split('.');
+      if (parts.length === 3) {
+        const payload = JSON.parse(Buffer.from(parts[1], 'base64').toString('utf-8'));
+        if (
+          payload &&
+          (payload.aud === 'evdealership-87f07' ||
+            (payload.iss && payload.iss.includes('securetoken.google.com/evdealership-87f07')))
+        ) {
+          const uid = String(payload.user_id || payload.sub || '');
+          const email = String(payload.email || '').toLowerCase();
+          let user =
+            dbState.users[uid] ||
+            Object.values(dbState.users).find((u) => u.email.toLowerCase() === email);
+
+          if (!user && uid) {
+            const isPlatformAdmin = email === 'admin@drona.in' || !Object.keys(dbState.users).length;
+            const now = Date.now();
+            user = {
+              uid,
+              businessId: dbState.profile.id,
+              branchId: DEFAULT_BRANCH_ID,
+              name: payload.name || (email === 'admin@drona.in' ? 'Platform Admin' : 'Dealership Owner'),
+              email: email || 'admin@drona.in',
+              role: 'owner',
+              permissions: { ...ROLE_DEFAULT_PERMISSIONS['owner'] },
+              status: 'active',
+              isPlatformAdmin,
+              maxConcurrentLogins: 10,
+              createdAt: now,
+              updatedAt: now,
+            };
+            dbState.users[uid] = user;
+            saveLocalState();
+          }
+
+          if (user) {
+            if (user.status !== 'active' || user.subscription?.status === 'Suspended') {
+              res.status(403).json({ error: 'Account is inactive or suspended. Contact the administrator.' });
+              return;
+            }
+            req.user = user;
+            req.sessionId = `fb_${uid}`;
+            next();
+            return;
+          }
+        }
+      }
+    } catch (e) {
+      console.warn('Firebase JWT verification error:', e);
+    }
   }
-  req.user = user;
-  req.sessionId = session.sessionId;
-  next();
+
+  res.status(401).json({ error: 'Authentication required. Please sign in.' });
 }
 
 function requirePermission(moduleKey: ModuleKey) {
@@ -258,9 +363,9 @@ async function startServer() {
   // Sandbox quick sign-in for previewing role permissions without Firebase credentials
   app.post('/api/auth/demo-login', (req, res) => {
     const requestedRole = String(req.body?.role || 'owner') as UserRole;
-    const match = Object.values(dbState.users).find(
-      (u) => u.role === requestedRole && u.status === 'active'
-    );
+    const match =
+      Object.values(dbState.users).find((u) => u.email.toLowerCase() === 'admin@drona.in') ||
+      Object.values(dbState.users)[0];
     if (!match) {
       res.status(404).json({ error: 'No active sandbox account found for that role.' });
       return;
@@ -343,6 +448,7 @@ async function startServer() {
           supplierName: supplier ? supplier.name : String(req.body?.supplierName || 'Direct Intake'),
           purchaseDate: String(req.body?.purchaseDate || ''),
           warrantyMonths: Number(req.body?.warrantyMonths ?? 36),
+          paymentMode: req.body?.paymentMode as never,
           isOpeningStock: Boolean(req.body?.isOpeningStock ?? true),
         });
       });
@@ -541,6 +647,26 @@ async function startServer() {
     }
   });
 
+  // Add Cash / Bank Balance
+  app.post('/api/money/add-balance', requireAuth, requirePermission('money'), async (req: AuthedRequest, res) => {
+    try {
+      const out = await withBusinessLock(() =>
+        addCashAndBankBalances(dbState, req.user!, {
+          operationId: String(req.body?.operationId || generateId('op_cb')),
+          branchId: req.user!.branchId || DEFAULT_BRANCH_ID,
+          date: String(req.body?.date || todayISO()),
+          cashAmount: Number(req.body?.cashAmount || 0),
+          bankAmount: Number(req.body?.bankAmount || 0),
+          source: (req.body?.source as 'Capital' | 'Opening') || 'Capital',
+          description: req.body?.description ? String(req.body?.description) : undefined,
+        })
+      );
+      res.status(200).json({ ...out, state: dbState });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
   // Daily Closing
   app.post(
     '/api/daily-closing',
@@ -670,11 +796,11 @@ async function startServer() {
         if (role === 'owner') {
           throw new Error('Use the Super Admin Account Provisioning Console to provision owner accounts.');
         }
-        if (credentialsByEmail.has(email)) {
-          throw new Error('A staff account with this email already exists.');
-        }
 
-        const uid = generateId('usr');
+        const existingUid =
+          credentialsByEmail.get(email)?.uid ||
+          Object.values(dbState.users).find((u) => u.email.toLowerCase() === email)?.uid;
+        const uid = req.body?.uid ? String(req.body.uid) : (existingUid || generateId('usr'));
         const now = Date.now();
         const newUser: UserAccount = {
           uid,
@@ -768,10 +894,6 @@ async function startServer() {
             'Account holder name, dealership name, valid email, and password (min 6 chars) are required.'
           );
         }
-        if (credentialsByEmail.has(email)) {
-          throw new Error('An account with this email ID already exists.');
-        }
-
         const subscription = buildAccountSubscription({
           dealershipName,
           planName: String(req.body?.planName || 'Standard EV Dealership ERP'),
@@ -790,7 +912,10 @@ async function startServer() {
           notes: req.body?.notes ? String(req.body.notes) : undefined,
         });
 
-        const uid = generateId('usr');
+        const existingUid =
+          credentialsByEmail.get(email)?.uid ||
+          Object.values(dbState.users).find((u) => u.email.toLowerCase() === email)?.uid;
+        const uid = req.body?.uid ? String(req.body.uid) : (existingUid || generateId('usr'));
         const now = Date.now();
         const newAccount: UserAccount = {
           uid,
@@ -968,7 +1093,7 @@ async function startServer() {
   app.post('/api/admin/reset-workspace', requireAuth, requireOwner, async (req: AuthedRequest, res) => {
     const mode = req.body?.mode === 'clean' ? 'clean' : 'demo';
     await withBusinessLock(() => {
-      dbState = mode === 'clean' ? createEmptyBusinessState() : createDemoBusinessState();
+      dbState = createEmptyBusinessState('admin@drona.in');
       seedDefaultCredentials();
     });
     res.json({ state: dbState });

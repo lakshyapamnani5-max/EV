@@ -15,7 +15,7 @@ type LoginFormValues = {
 };
 
 export function LoginPage() {
-  const { login, demoLogin, loading } = useErp();
+  const { login, loading } = useErp();
   const navigate = useNavigate();
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [forgotMode, setForgotMode] = useState(false);
@@ -29,7 +29,7 @@ export function LoginPage() {
   } = useForm<LoginFormValues>({
     resolver: zodResolver(loginSchema),
     defaultValues: {
-      email: 'owner@voltedge-ev.in',
+      email: '',
       password: '',
     },
   });
@@ -38,16 +38,6 @@ export function LoginPage() {
     setErrorMsg(null);
     try {
       await login(values.email, values.password);
-      navigate('/dashboard');
-    } catch (err) {
-      setErrorMsg((err as Error).message);
-    }
-  };
-
-  const handleSandboxSignIn = async (role: 'owner' | 'manager' | 'cashier' | 'accountant') => {
-    setErrorMsg(null);
-    try {
-      await demoLogin(role);
       navigate('/dashboard');
     } catch (err) {
       setErrorMsg((err as Error).message);
@@ -77,7 +67,7 @@ export function LoginPage() {
                 <Zap className="h-5 w-5" />
               </div>
               <span className="font-display text-xl font-bold tracking-tight text-[#171717]">
-                VoltEdge EV ERP
+                Drona EV ERP
               </span>
             </div>
 
@@ -97,7 +87,7 @@ export function LoginPage() {
               <span>Private staff access only — public registration is disabled.</span>
             </div>
             <p className="text-[#737373]">
-              Firebase Authentication &amp; Realtime Database architecture with per-ID login limits
+              Authentication &amp; Realtime Database architecture with per-ID login limits
               and automated accounting.
             </p>
             <div className="flex flex-wrap items-center gap-3 pt-1">
@@ -123,7 +113,7 @@ export function LoginPage() {
                     Sign in to your dealership
                   </h2>
                   <p className="text-xs text-[#737373] mt-1">
-                    Enter your staff email and password issued by the business owner.
+                    Enter your administrator or staff email and password.
                   </p>
                 </div>
 
@@ -143,7 +133,6 @@ export function LoginPage() {
                       id="login-email"
                       type="email"
                       autoComplete="email"
-                      placeholder="owner@voltedge-ev.in"
                       {...register('email')}
                     />
                     {errors.email && (
@@ -171,7 +160,6 @@ export function LoginPage() {
                       id="login-password"
                       type="password"
                       autoComplete="current-password"
-                      placeholder="Enter your password"
                       {...register('password')}
                     />
                     {errors.password && (
@@ -184,56 +172,6 @@ export function LoginPage() {
                     <ArrowRight className="h-4 w-4" />
                   </Button>
                 </form>
-
-                <div className="mt-7 pt-6 border-t border-[#E5E7EB]">
-                  <p className="text-xs font-semibold text-[#171717]">
-                    Preview Sandbox Quick Access
-                  </p>
-                  <p className="text-xs text-[#737373] mt-1 mb-3">
-                    Connected to Firebase RTDB project{' '}
-                    <code className="font-mono text-[#171717]">evdealership-87f07</code>. Sign in
-                    above with a Firebase Auth staff account, or explore role permissions instantly
-                    in the preview sandbox:
-                  </p>
-                  <div className="grid grid-cols-2 gap-2">
-                    <Button
-                      type="button"
-                      variant="secondary"
-                      size="sm"
-                      disabled={loading}
-                      onClick={() => handleSandboxSignIn('owner')}
-                    >
-                      Enter as Owner
-                    </Button>
-                    <Button
-                      type="button"
-                      variant="secondary"
-                      size="sm"
-                      disabled={loading}
-                      onClick={() => handleSandboxSignIn('manager')}
-                    >
-                      Enter as Manager
-                    </Button>
-                    <Button
-                      type="button"
-                      variant="secondary"
-                      size="sm"
-                      disabled={loading}
-                      onClick={() => handleSandboxSignIn('cashier')}
-                    >
-                      Enter as Cashier
-                    </Button>
-                    <Button
-                      type="button"
-                      variant="secondary"
-                      size="sm"
-                      disabled={loading}
-                      onClick={() => handleSandboxSignIn('accountant')}
-                    >
-                      Enter as Accountant
-                    </Button>
-                  </div>
-                </div>
               </>
             ) : (
               <>
@@ -245,7 +183,7 @@ export function LoginPage() {
                     Reset your password
                   </h2>
                   <p className="text-xs text-[#737373] mt-1">
-                    Enter your registered staff email to request a password reset link.
+                    Enter your registered email to request a password reset link.
                   </p>
                 </div>
 
@@ -262,14 +200,13 @@ export function LoginPage() {
 
                 <form onSubmit={handleForgotSubmit} className="space-y-4">
                   <div>
-                    <Label htmlFor="reset-email">Staff Email</Label>
+                    <Label htmlFor="reset-email">Email Address</Label>
                     <Input
                       id="reset-email"
                       type="email"
                       required
                       value={resetEmail}
                       onChange={(e) => setResetEmail(e.target.value)}
-                      placeholder="owner@voltedge-ev.in"
                     />
                   </div>
                   <div className="flex items-center gap-3">

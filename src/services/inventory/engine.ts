@@ -82,9 +82,9 @@ export function addVehicleRecord(
     model: string;
     variant: string;
     colour: string;
-    chassisNumber: string;
-    motorNumber: string;
-    batterySerialNumber: string;
+    chassisNumber?: string;
+    motorNumber?: string;
+    batterySerialNumber?: string;
     purchaseCost: number;
     additionalLandedCost: number;
     sellingPrice: number;
@@ -94,19 +94,20 @@ export function addVehicleRecord(
     supplierName: string;
     purchaseDate: string;
     warrantyMonths: number;
+    paymentMode?: 'Cash' | 'Bank' | 'UPI' | 'Credit' | 'Opening';
     isOpeningStock?: boolean;
     referenceId?: string;
     referenceNumber?: string;
     operationId?: string;
   }
 ): VehicleRecord {
-  const normChassis = normalizeIdentifier(input.chassisNumber);
-  const normMotor = normalizeIdentifier(input.motorNumber);
+  const normChassis = input.chassisNumber ? normalizeIdentifier(input.chassisNumber) : '';
+  const normMotor = input.motorNumber ? normalizeIdentifier(input.motorNumber) : '';
 
-  if (state.indexes.chassisToVehicleId[normChassis]) {
+  if (normChassis && state.indexes.chassisToVehicleId[normChassis]) {
     throw new Error(`Duplicate chassis number rejected: ${normChassis} already exists in inventory.`);
   }
-  if (state.indexes.motorToVehicleId[normMotor]) {
+  if (normMotor && state.indexes.motorToVehicleId[normMotor]) {
     throw new Error(`Duplicate motor number rejected: ${normMotor} already exists in inventory.`);
   }
 
@@ -124,7 +125,7 @@ export function addVehicleRecord(
     colour: input.colour.trim(),
     chassisNumber: normChassis,
     motorNumber: normMotor,
-    batterySerialNumber: normalizeIdentifier(input.batterySerialNumber),
+    batterySerialNumber: input.batterySerialNumber ? normalizeIdentifier(input.batterySerialNumber) : '',
     purchaseCost: round2(input.purchaseCost),
     additionalLandedCost: round2(input.additionalLandedCost || 0),
     totalCost,
@@ -143,8 +144,12 @@ export function addVehicleRecord(
   };
 
   state.vehicles[id] = vehicle;
-  state.indexes.chassisToVehicleId[normChassis] = id;
-  state.indexes.motorToVehicleId[normMotor] = id;
+  if (normChassis) {
+    state.indexes.chassisToVehicleId[normChassis] = id;
+  }
+  if (normMotor) {
+    state.indexes.motorToVehicleId[normMotor] = id;
+  }
 
   const moveId = generateId('smv');
   const movement: StockMovementRecord = {
@@ -154,7 +159,7 @@ export function addVehicleRecord(
     itemType: 'vehicle',
     itemId: id,
     itemName: `${vehicle.brand} ${vehicle.model} (${vehicle.variant})`,
-    skuOrChassis: normChassis,
+    skuOrChassis: normChassis || vehicle.model || id,
     movementType: input.isOpeningStock ? 'OPENING' : 'PURCHASE',
     quantityChange: 1,
     unitCost: totalCost,
@@ -173,15 +178,136 @@ export function addVehicleRecord(
   };
   state.stockMovements[moveId] = movement;
 
-  // If added directly as opening stock (outside a purchase transaction), post balanced opening journal
-  if (input.isOpeningStock) {
+  // Financial accounting impact based on payment / intake mode
+  const pMode = input.paymentMode || (input.isOpeningStock ? 'Opening' : undefined);
+
+  if (pMode === 'Cash') {
+    const je = createBalancedJournalEntry({
+      businessId: state.profile.id,
+      branchId: input.branchId,
+      date: vehicle.purchaseDate,
+      sourceType: 'PURCHASE',
+      sourceId: id,
+      narration: `EV Purchase (Cash): ${vehicle.brand} ${vehicle.model} (${normChassis || id})`,
+      lines: [
+        buildJournalLine('1100', totalCost, 0),
+        buildJournalLine('1001', 0, totalCost),
+      ],
+      actorUid: actor.uid,
+      operationId: input.operationId || generateId('op'),
+    });
+    state.journalEntries[je.id] = je;
+
+    const pmtId = generateId('pmt');
+    state.payments[pmtId] = {
+      id: pmtId,
+      businessId: state.profile.id,
+      branchId: input.branchId,
+      referenceNumber: `PAY-${normChassis || id}`,
+      date: vehicle.purchaseDate,
+      category: 'Supplier Payment',
+      direction: 'OUT',
+      mode: 'Cash',
+      amount: totalCost,
+      partyId: input.supplierId,
+      partyName: input.supplierName,
+      description: `Purchase of ${vehicle.brand} ${vehicle.model} (Cash)`,
+      operationId: input.operationId || generateId('op'),
+      status: 'active',
+      createdAt: now,
+      updatedAt: now,
+      createdBy: actor.uid,
+      updatedBy: actor.uid,
+    };
+  } else if (pMode === 'Bank' || pMode === 'UPI') {
+    const je = createBalancedJournalEntry({
+      businessId: state.profile.id,
+      branchId: input.branchId,
+      date: vehicle.purchaseDate,
+      sourceType: 'PURCHASE',
+      sourceId: id,
+      narration: `EV Purchase (${pMode}): ${vehicle.brand} ${vehicle.model} (${normChassis || id})`,
+      lines: [
+        buildJournalLine('1100', totalCost, 0),
+        buildJournalLine('1002', 0, totalCost),
+      ],
+      actorUid: actor.uid,
+      operationId: input.operationId || generateId('op'),
+    });
+    state.journalEntries[je.id] = je;
+
+    const pmtId = generateId('pmt');
+    state.payments[pmtId] = {
+      id: pmtId,
+      businessId: state.profile.id,
+      branchId: input.branchId,
+      referenceNumber: `PAY-${normChassis || id}`,
+      date: vehicle.purchaseDate,
+      category: 'Supplier Payment',
+      direction: 'OUT',
+      mode: pMode === 'UPI' ? 'UPI' : 'Bank',
+      amount: totalCost,
+      partyId: input.supplierId,
+      partyName: input.supplierName,
+      description: `Purchase of ${vehicle.brand} ${vehicle.model} (${pMode})`,
+      operationId: input.operationId || generateId('op'),
+      status: 'active',
+      createdAt: now,
+      updatedAt: now,
+      createdBy: actor.uid,
+      updatedBy: actor.uid,
+    };
+  } else if (pMode === 'Credit') {
+    const je = createBalancedJournalEntry({
+      businessId: state.profile.id,
+      branchId: input.branchId,
+      date: vehicle.purchaseDate,
+      sourceType: 'PURCHASE',
+      sourceId: id,
+      narration: `EV Purchase (Credit): ${vehicle.brand} ${vehicle.model} (${normChassis || id})`,
+      lines: [
+        buildJournalLine('1100', totalCost, 0),
+        buildJournalLine('2001', 0, totalCost),
+      ],
+      actorUid: actor.uid,
+      operationId: input.operationId || generateId('op'),
+    });
+    state.journalEntries[je.id] = je;
+
+    const supplier = input.supplierId ? state.parties[input.supplierId] : undefined;
+    if (supplier) {
+      supplier.currentBalance = round2(supplier.currentBalance - totalCost);
+      supplier.updatedAt = now;
+      supplier.updatedBy = actor.uid;
+      const ledId = generateId('led');
+      state.partyLedgers[ledId] = {
+        id: ledId,
+        businessId: state.profile.id,
+        branchId: input.branchId,
+        partyId: supplier.id,
+        partyName: supplier.name,
+        date: vehicle.purchaseDate,
+        entryType: 'PURCHASE',
+        referenceId: id,
+        referenceNumber: normChassis || id,
+        description: `Direct Intake: ${vehicle.brand} ${vehicle.model}`,
+        amountDelta: -totalCost,
+        runningBalance: supplier.currentBalance,
+        status: 'active',
+        createdAt: now,
+        updatedAt: now,
+        createdBy: actor.uid,
+        updatedBy: actor.uid,
+      };
+    }
+  } else if (input.isOpeningStock || pMode === 'Opening') {
     const je = createBalancedJournalEntry({
       businessId: state.profile.id,
       branchId: input.branchId,
       date: vehicle.purchaseDate,
       sourceType: 'OPENING',
       sourceId: id,
-      narration: `Opening EV Inventory: ${vehicle.brand} ${vehicle.model} (${normChassis})`,
+      narration: `Opening EV Inventory: ${vehicle.brand} ${vehicle.model} (${normChassis || id})`,
       lines: [
         buildJournalLine('1100', totalCost, 0),
         buildJournalLine('3003', 0, totalCost),

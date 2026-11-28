@@ -9,6 +9,7 @@ import {
   calculateWeightedAverageCost,
 } from '../../src/services/inventory/engine';
 import {
+  addCashAndBankBalances,
   createParty,
   importOpeningBalances,
   processPurchase,
@@ -24,7 +25,7 @@ import {
   computeTrialBalance,
   getCashAndBankBalances,
 } from '../../src/services/accounting/engine';
-import { formatDateIN, formatINR } from '../../src/utils/format';
+import { amountInWordsINR, formatDateIN, formatINR } from '../../src/utils/format';
 
 function setupCleanBusiness() {
   const state = createEmptyBusinessState();
@@ -60,6 +61,9 @@ function setupCleanBusiness() {
 test('Indian currency and date formatting match ₹1,25,000.00 and DD/MM/YYYY', () => {
   assert.equal(formatINR(125000), '₹1,25,000.00');
   assert.equal(formatDateIN('2026-11-25'), '25/11/2026');
+  assert.equal(amountInWordsINR(131000), 'INR One Lakh Thirty One Thousand Only');
+  assert.equal(amountInWordsINR(6238.08), 'INR Six Thousand Two Hundred Thirty Eight and Eight paise Only');
+  assert.equal(amountInWordsINR(0), 'INR Zero Only');
 });
 
 test('Prevents duplicate chassis number and duplicate motor number for EV bikes', () => {
@@ -134,6 +138,73 @@ test('Prevents duplicate chassis number and duplicate motor number for EV bikes'
       }),
     /Duplicate motor number/
   );
+
+  // Optional chassisNumber and motorNumber: adding multiple bikes without them succeeds without collision
+  const bikeNoChassis1 = addVehicleRecord(state, owner, {
+    branchId: DEFAULT_BRANCH_ID,
+    brand: 'Ather',
+    model: '450S',
+    variant: 'Core',
+    colour: 'White',
+    batterySerialNumber: 'BAT_OPT_1',
+    purchaseCost: 90000,
+    additionalLandedCost: 0,
+    sellingPrice: 110000,
+    hsnCode: '87116010',
+    gstRate: 5,
+    supplierId: supplier.id,
+    supplierName: supplier.name,
+    purchaseDate: '2026-11-25',
+    warrantyMonths: 36,
+  });
+  assert.equal(bikeNoChassis1.chassisNumber, '');
+  assert.equal(bikeNoChassis1.motorNumber, '');
+
+  const bikeNoChassis2 = addVehicleRecord(state, owner, {
+    branchId: DEFAULT_BRANCH_ID,
+    brand: 'Ather',
+    model: '450S',
+    variant: 'Core',
+    colour: 'Black',
+    chassisNumber: '',
+    motorNumber: '',
+    batterySerialNumber: 'BAT_OPT_2',
+    purchaseCost: 90000,
+    additionalLandedCost: 0,
+    sellingPrice: 110000,
+    hsnCode: '87116010',
+    gstRate: 5,
+    supplierId: supplier.id,
+    supplierName: supplier.name,
+    purchaseDate: '2026-11-25',
+    warrantyMonths: 36,
+  });
+  assert.equal(bikeNoChassis2.chassisNumber, '');
+  assert.equal(bikeNoChassis2.motorNumber, '');
+
+  // Battery serial number is also optional
+  const bikeNoBattery = addVehicleRecord(state, owner, {
+    branchId: DEFAULT_BRANCH_ID,
+    brand: 'Ather',
+    model: '450X',
+    variant: 'Apex',
+    colour: 'Blue',
+    chassisNumber: '',
+    motorNumber: '',
+    batterySerialNumber: '',
+    purchaseCost: 120000,
+    additionalLandedCost: 0,
+    sellingPrice: 145000,
+    hsnCode: '87116010',
+    gstRate: 5,
+    supplierId: supplier.id,
+    supplierName: supplier.name,
+    purchaseDate: '2026-11-25',
+    warrantyMonths: 36,
+  });
+  assert.equal(bikeNoBattery.chassisNumber, '');
+  assert.equal(bikeNoBattery.motorNumber, '');
+  assert.equal(bikeNoBattery.batterySerialNumber, '');
 });
 
 test('Purchase increases stock with weighted-average costing and updates supplier payable', () => {
@@ -519,7 +590,7 @@ test('Admin provisioning validates trial/payment dates, computes amount due, rec
   assert.equal(afterPay.status, 'Active');
 
   // Enforce per-ID maxConcurrentLogins
-  const cashier = { ...state.users['usr_cashier_03'], maxConcurrentLogins: 1 };
+  const cashier = { ...state.users['usr_owner_01'], uid: 'usr_cashier_03', maxConcurrentLogins: 1 };
   assert.equal(evaluateLoginAllowance({ user: cashier, activeSessions: [] }).allowed, true);
   const blocked = evaluateLoginAllowance({
     user: cashier,
@@ -544,4 +615,192 @@ test('Admin provisioning validates trial/payment dates, computes amount due, rec
   const suspCheck = evaluateLoginAllowance({ user: suspendedUser, activeSessions: [] });
   assert.equal(suspCheck.allowed, false);
   assert.match(suspCheck.reason || '', /suspended/i);
+});
+
+test('Directly adding Cash and Bank amounts increases balances; Cash/Bank sales increase them, and Cash/Bank purchases decrease them', () => {
+  const { state, owner, supplier, customer } = setupCleanBusiness();
+
+  // Initial balances: openingCash = 50,000, openingBank = 200,000
+  let balances = getCashAndBankBalances(state);
+  assert.equal(balances.cashInHand, 50000);
+  assert.equal(balances.bankBalance, 200000);
+
+  // 1. Directly add cash (₹25,000) and bank (₹50,000)
+  addCashAndBankBalances(state, owner, {
+    branchId: DEFAULT_BRANCH_ID,
+    date: '2026-11-26',
+    cashAmount: 25000,
+    bankAmount: 50000,
+    source: 'Capital',
+    description: 'Fresh promoter capital addition',
+  });
+
+  balances = getCashAndBankBalances(state);
+  assert.equal(balances.cashInHand, 75000);
+  assert.equal(balances.bankBalance, 250000);
+
+  // 2. Add an EV bike with paymentMode: 'Cash' (₹60,000) -> Cash decreases by 60,000
+  const bike1 = addVehicleRecord(state, owner, {
+    branchId: DEFAULT_BRANCH_ID,
+    brand: 'Revolt',
+    model: 'RV400',
+    variant: 'Standard',
+    colour: 'Rebel Red',
+    purchaseCost: 60000,
+    additionalLandedCost: 0,
+    sellingPrice: 85000,
+    hsnCode: '87116010',
+    gstRate: 5,
+    supplierId: supplier.id,
+    supplierName: supplier.name,
+    purchaseDate: '2026-11-26',
+    warrantyMonths: 24,
+    paymentMode: 'Cash',
+  });
+
+  balances = getCashAndBankBalances(state);
+  assert.equal(balances.cashInHand, 15000); // 75,000 - 60,000
+
+  // 3. Add an EV bike with paymentMode: 'Bank' (₹70,000) -> Bank decreases by 70,000
+  const bike2 = addVehicleRecord(state, owner, {
+    branchId: DEFAULT_BRANCH_ID,
+    brand: 'Ola',
+    model: 'S1 Air',
+    variant: 'Standard',
+    colour: 'Stellar Blue',
+    purchaseCost: 70000,
+    additionalLandedCost: 0,
+    sellingPrice: 95000,
+    hsnCode: '87116010',
+    gstRate: 5,
+    supplierId: supplier.id,
+    supplierName: supplier.name,
+    purchaseDate: '2026-11-26',
+    warrantyMonths: 24,
+    paymentMode: 'Bank',
+  });
+
+  balances = getCashAndBankBalances(state);
+  assert.equal(balances.bankBalance, 180000); // 250,000 - 70,000
+
+  // 4. Sell bike1 via Cash -> Cash increases by selling price (₹85,000)
+  const { invoice: sale1 } = processSaleInvoice(state, owner, {
+    operationId: 'op_sale_cash_test_01',
+    branchId: DEFAULT_BRANCH_ID,
+    customerId: customer.id,
+    invoiceType: 'GST',
+    invoiceDate: '2026-11-26',
+    paymentMethod: 'Cash',
+    paidCashAmount: 85000,
+    paidBankAmount: 0,
+    status: 'Finalized',
+    items: [
+      {
+        itemType: 'vehicle',
+        itemId: bike1.id,
+        quantity: 1,
+        unitPrice: 80952.38,
+      },
+    ],
+  });
+  assert.equal(sale1.status, 'Finalized');
+  assert.equal(sale1.grandTotal, 85000);
+
+  balances = getCashAndBankBalances(state);
+  assert.equal(balances.cashInHand, 100000); // 15,000 + 85,000
+
+  // 5. Sell bike2 via Bank/UPI -> Bank increases by selling price (₹95,000)
+  const { invoice: sale2 } = processSaleInvoice(state, owner, {
+    operationId: 'op_sale_upi_test_02',
+    branchId: DEFAULT_BRANCH_ID,
+    customerId: customer.id,
+    invoiceType: 'GST',
+    invoiceDate: '2026-11-26',
+    paymentMethod: 'UPI',
+    paidCashAmount: 0,
+    paidBankAmount: 95000,
+    status: 'Finalized',
+    items: [
+      {
+        itemType: 'vehicle',
+        itemId: bike2.id,
+        quantity: 1,
+        unitPrice: 90476.19,
+      },
+    ],
+  });
+  assert.equal(sale2.status, 'Finalized');
+  assert.equal(sale2.grandTotal, 95000);
+
+  balances = getCashAndBankBalances(state);
+  assert.equal(balances.bankBalance, 275000); // 180,000 + 95,000
+
+  // 6. Spare parts purchase via Cash -> Cash decreases by ₹5,900
+  const spare = addSparePartRecord(state, owner, {
+    branchId: DEFAULT_BRANCH_ID,
+    name: 'Brake Disc',
+    sku: 'BRK-DISC-01',
+    category: 'Brakes',
+    brand: 'Bosch',
+    hsnCode: '87141090',
+    gstRate: 18,
+    unit: 'Piece',
+    purchasePrice: 1000,
+    sellingPrice: 1500,
+    availableQty: 0,
+    minStock: 5,
+  });
+
+  const { purchase: pur1 } = processPurchase(state, owner, {
+    operationId: 'op_pur_cash_test_01',
+    branchId: DEFAULT_BRANCH_ID,
+    supplierId: supplier.id,
+    purchaseDate: '2026-11-26',
+    transportCharges: 0,
+    otherCharges: 0,
+    paymentMethod: 'Cash',
+    paidCashAmount: 5900,
+    paidBankAmount: 0,
+    status: 'Finalized',
+    items: [
+      {
+        itemType: 'spare_part',
+        sparePartId: spare.id,
+        quantity: 5,
+        unitCost: 1000,
+        gstRate: 18,
+      },
+    ],
+  });
+  assert.equal(pur1.grandTotal, 5900);
+
+  balances = getCashAndBankBalances(state);
+  assert.equal(balances.cashInHand, 94100); // 100,000 - 5,900
+
+  // 7. Spare parts purchase via Bank -> Bank decreases by ₹11,800
+  const { purchase: pur2 } = processPurchase(state, owner, {
+    operationId: 'op_pur_bank_test_02',
+    branchId: DEFAULT_BRANCH_ID,
+    supplierId: supplier.id,
+    purchaseDate: '2026-11-26',
+    transportCharges: 0,
+    otherCharges: 0,
+    paymentMethod: 'Bank',
+    paidCashAmount: 0,
+    paidBankAmount: 11800,
+    status: 'Finalized',
+    items: [
+      {
+        itemType: 'spare_part',
+        sparePartId: spare.id,
+        quantity: 10,
+        unitCost: 1000,
+        gstRate: 18,
+      },
+    ],
+  });
+  assert.equal(pur2.grandTotal, 11800);
+
+  balances = getCashAndBankBalances(state);
+  assert.equal(balances.bankBalance, 263200); // 275,000 - 11,800
 });

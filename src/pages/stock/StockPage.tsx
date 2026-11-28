@@ -43,6 +43,7 @@ export function StockPage() {
     supplierId: '',
     purchaseDate: todayISO(),
     warrantyMonths: '36',
+    paymentMode: 'Cash' as 'Cash' | 'Bank' | 'UPI' | 'Credit' | 'Opening',
   });
 
   // Add Spare Part form state
@@ -132,7 +133,8 @@ export function StockPage() {
         sellingPrice: Number(bikeForm.sellingPrice),
         gstRate: Number(bikeForm.gstRate),
         warrantyMonths: Number(bikeForm.warrantyMonths),
-        isOpeningStock: true,
+        paymentMode: bikeForm.paymentMode,
+        isOpeningStock: bikeForm.paymentMode === 'Opening',
       })) as { state?: BusinessDatabaseState };
       if (res.state) setStateDirectly(res.state);
       notify('success', `EV Bike ${bikeForm.brand} ${bikeForm.model} added to stock.`);
@@ -153,6 +155,7 @@ export function StockPage() {
         supplierId: '',
         purchaseDate: todayISO(),
         warrantyMonths: '36',
+        paymentMode: 'Cash',
       });
     } catch (err) {
       notify('error', (err as Error).message);
@@ -287,11 +290,6 @@ export function StockPage() {
             <Search className="h-4 w-4 text-[#737373] absolute left-3 top-1/2 -translate-y-1/2" />
             <Input
               aria-label="Search inventory"
-              placeholder={
-                tab === 'bikes'
-                  ? 'Search model, chassis, motor...'
-                  : 'Search part name, SKU, brand...'
-              }
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               className="pl-9"
@@ -361,9 +359,9 @@ export function StockPage() {
                         </p>
                       </td>
                       <td className="py-3.5 px-4 font-mono text-xs text-[#525252]">
-                        <p className="text-[#171717] font-medium">{v.chassisNumber}</p>
+                        <p className="text-[#171717] font-medium">{v.chassisNumber || '—'}</p>
                         <p className="text-[#737373]">
-                          M: {v.motorNumber} · B: {v.batterySerialNumber}
+                          M: {v.motorNumber || '—'} · B: {v.batterySerialNumber || '—'}
                         </p>
                       </td>
                       <td className="py-3.5 px-4 text-xs text-[#525252] num-cell">
@@ -544,7 +542,6 @@ export function StockPage() {
               <Input
                 id="v-brand"
                 required
-                placeholder="e.g. Ather, TVS, Bajaj"
                 value={bikeForm.brand}
                 onChange={(e) => setBikeForm({ ...bikeForm, brand: e.target.value })}
               />
@@ -554,7 +551,6 @@ export function StockPage() {
               <Input
                 id="v-model"
                 required
-                placeholder="e.g. 450X, iQube"
                 value={bikeForm.model}
                 onChange={(e) => setBikeForm({ ...bikeForm, model: e.target.value })}
               />
@@ -564,7 +560,6 @@ export function StockPage() {
               <Input
                 id="v-variant"
                 required
-                placeholder="e.g. 3.7 kWh Pro"
                 value={bikeForm.variant}
                 onChange={(e) => setBikeForm({ ...bikeForm, variant: e.target.value })}
               />
@@ -574,40 +569,33 @@ export function StockPage() {
               <Input
                 id="v-colour"
                 required
-                placeholder="e.g. Space Grey"
                 value={bikeForm.colour}
                 onChange={(e) => setBikeForm({ ...bikeForm, colour: e.target.value })}
               />
             </div>
             <div>
-              <Label htmlFor="v-chassis">Chassis Number (Unique)</Label>
+              <Label htmlFor="v-chassis">Chassis Number (Optional)</Label>
               <Input
                 id="v-chassis"
-                required
                 className="font-mono uppercase"
-                placeholder="MD9AE450X26P00201"
                 value={bikeForm.chassisNumber}
                 onChange={(e) => setBikeForm({ ...bikeForm, chassisNumber: e.target.value })}
               />
             </div>
             <div>
-              <Label htmlFor="v-motor">Motor Number (Unique)</Label>
+              <Label htmlFor="v-motor">Motor Number (Optional)</Label>
               <Input
                 id="v-motor"
-                required
                 className="font-mono uppercase"
-                placeholder="MTR450X2600201"
                 value={bikeForm.motorNumber}
                 onChange={(e) => setBikeForm({ ...bikeForm, motorNumber: e.target.value })}
               />
             </div>
             <div>
-              <Label htmlFor="v-battery">Battery Serial Number</Label>
+              <Label htmlFor="v-battery">Battery Serial Number (Optional)</Label>
               <Input
                 id="v-battery"
-                required
                 className="font-mono uppercase"
-                placeholder="BAT37K2600201"
                 value={bikeForm.batterySerialNumber}
                 onChange={(e) => setBikeForm({ ...bikeForm, batterySerialNumber: e.target.value })}
               />
@@ -625,6 +613,25 @@ export function StockPage() {
                     {s.name}
                   </option>
                 ))}
+              </Select>
+            </div>
+            <div>
+              <Label htmlFor="v-paymode">Payment / Intake Mode</Label>
+              <Select
+                id="v-paymode"
+                value={bikeForm.paymentMode}
+                onChange={(e) =>
+                  setBikeForm({
+                    ...bikeForm,
+                    paymentMode: e.target.value as 'Cash' | 'Bank' | 'UPI' | 'Credit' | 'Opening',
+                  })
+                }
+              >
+                <option value="Cash">Cash (Decreases Cash in Hand)</option>
+                <option value="Bank">Bank Transfer (Decreases Bank Balance)</option>
+                <option value="UPI">UPI (Decreases Bank Balance)</option>
+                <option value="Credit">Credit (Pay Later / Supplier Due)</option>
+                <option value="Opening">Opening Stock (Existing Inventory)</option>
               </Select>
             </div>
             <div>
@@ -699,7 +706,6 @@ export function StockPage() {
               <Input
                 id="p-name"
                 required
-                placeholder="e.g. Rear Disc Brake Caliper"
                 value={partForm.name}
                 onChange={(e) => setPartForm({ ...partForm, name: e.target.value })}
               />
@@ -710,7 +716,6 @@ export function StockPage() {
                 id="p-sku"
                 required
                 className="font-mono uppercase"
-                placeholder="BRK-CAL-RR"
                 value={partForm.sku}
                 onChange={(e) => setPartForm({ ...partForm, sku: e.target.value })}
               />
@@ -729,7 +734,6 @@ export function StockPage() {
               <Input
                 id="p-brand"
                 required
-                placeholder="e.g. Bosch EV"
                 value={partForm.brand}
                 onChange={(e) => setPartForm({ ...partForm, brand: e.target.value })}
               />
@@ -854,7 +858,6 @@ export function StockPage() {
             <Input
               id="dmg-reason"
               required
-              placeholder="e.g. Damaged during transit / cracked housing"
               value={damageReason}
               onChange={(e) => setDamageReason(e.target.value)}
             />

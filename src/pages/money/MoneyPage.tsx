@@ -5,6 +5,7 @@ import {
   ArrowUpRight,
   ArrowLeftRight,
   Landmark,
+  Plus,
 } from 'lucide-react';
 import { useErp } from '../../contexts/ErpContext';
 import { erpClient } from '../../services/database/client';
@@ -43,7 +44,7 @@ export function MoneyPage() {
   const { state, setStateDirectly, notify } = useErp();
   const [searchParams, setSearchParams] = useSearchParams();
   const [filterMode, setFilterMode] = useState<'ALL' | 'Cash' | 'Bank' | 'Expense'>('ALL');
-  const [modalKind, setModalKind] = useState<null | 'receive' | 'pay' | 'cash_to_bank' | 'bank_to_cash'>(null);
+  const [modalKind, setModalKind] = useState<null | 'receive' | 'pay' | 'cash_to_bank' | 'bank_to_cash' | 'add_cash_bank'>(null);
   const [submitting, setSubmitting] = useState(false);
 
   const [form, setForm] = useState({
@@ -53,6 +54,14 @@ export function MoneyPage() {
     amount: '',
     partyId: '',
     expenseAccountCode: '5600' as ExpenseAccountCode,
+    description: '',
+  });
+
+  const [addBalanceForm, setAddBalanceForm] = useState({
+    date: todayISO(),
+    cashAmount: '',
+    bankAmount: '',
+    source: 'Capital' as 'Capital' | 'Opening',
     description: '',
   });
 
@@ -76,6 +85,17 @@ export function MoneyPage() {
         mode: 'Bank',
       }));
       setModalKind('pay');
+      setSearchParams({}, { replace: true });
+    } else if (action === 'add_balance') {
+      const mode = searchParams.get('mode');
+      setAddBalanceForm({
+        date: todayISO(),
+        cashAmount: mode === 'Bank' ? '0' : '',
+        bankAmount: mode === 'Cash' ? '0' : '',
+        source: 'Capital',
+        description: '',
+      });
+      setModalKind('add_cash_bank');
       setSearchParams({}, { replace: true });
     }
   }, [searchParams, setSearchParams]);
@@ -188,45 +208,130 @@ export function MoneyPage() {
     }
   };
 
+  const handleAddBalanceSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const c = Number(addBalanceForm.cashAmount || 0);
+    const b = Number(addBalanceForm.bankAmount || 0);
+    if (c <= 0 && b <= 0) {
+      notify('error', 'Please enter a Cash or Bank amount greater than zero.');
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const res = (await erpClient.addCashAndBank({
+        operationId: generateId('op_cb'),
+        date: addBalanceForm.date,
+        cashAmount: c,
+        bankAmount: b,
+        source: addBalanceForm.source,
+        description: addBalanceForm.description,
+      })) as { state?: BusinessDatabaseState };
+
+      if (res.state) setStateDirectly(res.state);
+      notify(
+        'success',
+        `Successfully added ${c > 0 ? `₹${c.toLocaleString('en-IN')} Cash` : ''}${c > 0 && b > 0 ? ' and ' : ''}${b > 0 ? `₹${b.toLocaleString('en-IN')} Bank balance` : ''}.`
+      );
+      setModalKind(null);
+      setAddBalanceForm({
+        date: todayISO(),
+        cashAmount: '',
+        bankAmount: '',
+        source: 'Capital',
+        description: '',
+      });
+    } catch (err) {
+      notify('error', (err as Error).message);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       {/* 4 Live Balance Cards (Read-only, derived from double-entry journal) */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <Card className="p-5">
-          <p className="text-xs text-[#737373]">Cash in Hand</p>
-          <p className="mt-1.5 text-2xl font-semibold num-cell text-[#171717]">
-            {formatINR(balances.cashInHand)}
-          </p>
-          <p className="mt-1 text-xs text-[#737373]">Auto-calculated from ledger</p>
+        <Card className="p-5 flex flex-col justify-between">
+          <div>
+            <div className="flex items-center justify-between">
+              <p className="text-xs text-[#737373]">Cash in Hand</p>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-6 px-2 text-xs font-medium text-emerald-700 bg-emerald-50 hover:bg-emerald-100"
+                onClick={() => {
+                  setAddBalanceForm({
+                    date: todayISO(),
+                    cashAmount: '',
+                    bankAmount: '0',
+                    source: 'Capital',
+                    description: '',
+                  });
+                  setModalKind('add_cash_bank');
+                }}
+              >
+                + Add Cash
+              </Button>
+            </div>
+            <p className="mt-1.5 text-2xl font-semibold num-cell text-[#171717]">
+              {formatINR(balances.cashInHand)}
+            </p>
+          </div>
+          <p className="mt-2 text-xs text-[#737373]">Auto-calculated from ledger</p>
         </Card>
-        <Card className="p-5">
-          <p className="text-xs text-[#737373]">Bank Balance</p>
-          <p className="mt-1.5 text-2xl font-semibold num-cell text-[#171717]">
-            {formatINR(balances.bankBalance)}
-          </p>
-          <p className="mt-1 text-xs text-[#737373]">Bank / UPI / Card account</p>
+        <Card className="p-5 flex flex-col justify-between">
+          <div>
+            <div className="flex items-center justify-between">
+              <p className="text-xs text-[#737373]">Bank Balance</p>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-6 px-2 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100"
+                onClick={() => {
+                  setAddBalanceForm({
+                    date: todayISO(),
+                    cashAmount: '0',
+                    bankAmount: '',
+                    source: 'Capital',
+                    description: '',
+                  });
+                  setModalKind('add_cash_bank');
+                }}
+              >
+                + Add Bank
+              </Button>
+            </div>
+            <p className="mt-1.5 text-2xl font-semibold num-cell text-[#171717]">
+              {formatINR(balances.bankBalance)}
+            </p>
+          </div>
+          <p className="mt-2 text-xs text-[#737373]">Bank / UPI / Card account</p>
         </Card>
-        <Card className="p-5">
-          <p className="text-xs text-[#737373]">Money to Receive</p>
-          <p className="mt-1.5 text-2xl font-semibold num-cell text-[#D97706]">
-            {formatINR(totalToReceive)}
-          </p>
-          <p className="mt-1 text-xs text-[#737373]">
+        <Card className="p-5 flex flex-col justify-between">
+          <div>
+            <p className="text-xs text-[#737373]">Money to Receive</p>
+            <p className="mt-1.5 text-2xl font-semibold num-cell text-[#D97706]">
+              {formatINR(totalToReceive)}
+            </p>
+          </div>
+          <p className="mt-2 text-xs text-[#737373]">
             Includes loans lent: {formatINR(balances.loansReceivable, false)}
           </p>
         </Card>
-        <Card className="p-5">
-          <p className="text-xs text-[#737373]">Money to Pay</p>
-          <p className="mt-1.5 text-2xl font-semibold num-cell text-[#DC2626]">
-            {formatINR(totalToPay)}
-          </p>
-          <p className="mt-1 text-xs text-[#737373]">
+        <Card className="p-5 flex flex-col justify-between">
+          <div>
+            <p className="text-xs text-[#737373]">Money to Pay</p>
+            <p className="mt-1.5 text-2xl font-semibold num-cell text-[#DC2626]">
+              {formatINR(totalToPay)}
+            </p>
+          </div>
+          <p className="mt-2 text-xs text-[#737373]">
             Includes loans borrowed: {formatINR(balances.loansPayable, false)}
           </p>
         </Card>
       </div>
 
-      {/* 4 Quick Actions */}
+      {/* 5 Quick Actions */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <SegmentedTabs
           value={filterMode}
@@ -240,8 +345,23 @@ export function MoneyPage() {
         />
 
         <div className="flex flex-wrap items-center gap-2">
-          <Button onClick={() => openModal('receive')}>
-            <ArrowDownLeft className="h-4 w-4" />
+          <Button
+            onClick={() => {
+              setAddBalanceForm({
+                date: todayISO(),
+                cashAmount: '',
+                bankAmount: '',
+                source: 'Capital',
+                description: '',
+              });
+              setModalKind('add_cash_bank');
+            }}
+          >
+            <Plus className="h-4 w-4" />
+            <span>Add Cash / Bank</span>
+          </Button>
+          <Button variant="secondary" onClick={() => openModal('receive')}>
+            <ArrowDownLeft className="h-4 w-4 text-emerald-600" />
             <span>Receive Money</span>
           </Button>
           <Button variant="secondary" onClick={() => openModal('pay')}>
@@ -400,7 +520,6 @@ export function MoneyPage() {
                 required
                 min="1"
                 step="0.01"
-                placeholder="0.00"
                 value={form.amount}
                 onChange={(e) => setForm({ ...form, amount: e.target.value })}
               />
@@ -452,7 +571,6 @@ export function MoneyPage() {
               <Input
                 id="mon-desc"
                 required
-                placeholder="e.g. Received via UPI against invoice"
                 value={form.description}
                 onChange={(e) => setForm({ ...form, description: e.target.value })}
               />
@@ -465,6 +583,89 @@ export function MoneyPage() {
             </Button>
             <Button type="submit" disabled={submitting}>
               {submitting ? 'Recording...' : 'Save Transaction'}
+            </Button>
+          </div>
+        </form>
+      </DialogModal>
+
+      {/* Add Cash & Bank Balance Modal */}
+      <DialogModal
+        open={modalKind === 'add_cash_bank'}
+        onClose={() => setModalKind(null)}
+        title="Add Cash &amp; Bank Balance"
+        description="Add cash in hand, bank deposit, starting balance, or capital fund to your dealership."
+        maxWidthClass="max-w-lg"
+      >
+        <form onSubmit={handleAddBalanceSubmit} className="space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <Label htmlFor="ab-date">Date</Label>
+              <Input
+                id="ab-date"
+                type="date"
+                required
+                value={addBalanceForm.date}
+                onChange={(e) => setAddBalanceForm({ ...addBalanceForm, date: e.target.value })}
+              />
+            </div>
+
+            <div>
+              <Label htmlFor="ab-source">Source / Accounting Head</Label>
+              <Select
+                id="ab-source"
+                value={addBalanceForm.source}
+                onChange={(e) =>
+                  setAddBalanceForm({
+                    ...addBalanceForm,
+                    source: e.target.value as 'Capital' | 'Opening',
+                  })
+                }
+              >
+                <option value="Capital">Capital Introduced (Owner Fund)</option>
+                <option value="Opening">Opening Balance (Setup Balance)</option>
+              </Select>
+            </div>
+
+            <div>
+              <Label htmlFor="ab-cash">Cash Amount to Add (₹)</Label>
+              <Input
+                id="ab-cash"
+                type="number"
+                min="0"
+                step="0.01"
+                value={addBalanceForm.cashAmount}
+                onChange={(e) => setAddBalanceForm({ ...addBalanceForm, cashAmount: e.target.value })}
+              />
+            </div>
+
+            <div>
+              <Label htmlFor="ab-bank">Bank Amount to Add (₹)</Label>
+              <Input
+                id="ab-bank"
+                type="number"
+                min="0"
+                step="0.01"
+                value={addBalanceForm.bankAmount}
+                onChange={(e) => setAddBalanceForm({ ...addBalanceForm, bankAmount: e.target.value })}
+              />
+            </div>
+
+            <div className="sm:col-span-2">
+              <Label htmlFor="ab-desc">Description / Reference Note</Label>
+              <Input
+                id="ab-desc"
+                value={addBalanceForm.description}
+                onChange={(e) => setAddBalanceForm({ ...addBalanceForm, description: e.target.value })}
+              />
+            </div>
+          </div>
+
+          <div className="flex justify-end gap-2 pt-3 border-t border-[#E5E7EB]">
+            <Button type="button" variant="secondary" onClick={() => setModalKind(null)}>
+              Cancel
+            </Button>
+            <Button type="submit" disabled={submitting}>
+              {submitting ? 'Adding...' : 'Save &amp; Add Balance'}
             </Button>
           </div>
         </form>
