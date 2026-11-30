@@ -651,6 +651,15 @@ export const erpClient = {
         }
       }
     } else {
+      if (staticHostDetected && isFirebaseConfigured) {
+        const services = getFirebaseServices();
+        if (services && services.auth.currentUser) {
+          currentMode = 'firebase';
+          const snap = await get(ref(services.rtdb, getBusinessPath()));
+          return normalizeRtdbState(snap.exists() ? snap.val() : {});
+        }
+        throw new Error('Your session expired. Please sign in again.');
+      }
       state = await apiRequest<BusinessDatabaseState>('/api/state');
       if (isFirebaseConfigured) {
         try {
@@ -1782,7 +1791,10 @@ export const erpClient = {
       }
     }
 
-    if (staticHostDetected && currentMode === 'firebase' && createdRequest) {
+    if (staticHostDetected && currentMode === 'firebase') {
+      if (!createdRequest) {
+        throw new Error('Please sign in again to submit your UPI payment.');
+      }
       const refreshed = await this.getState();
       refreshed.subscriptionPaymentRequests = {
         ...(refreshed.subscriptionPaymentRequests || {}),
@@ -1821,6 +1833,9 @@ export const erpClient = {
           [createdRequest.id]: createdRequest,
         };
         return { request: createdRequest, state: refreshed };
+      }
+      if (isStaticApiUnavailable(apiErr)) {
+        throw new Error('Unable to submit payment right now. Please sign in again and retry.');
       }
       throw apiErr;
     }
@@ -1878,7 +1893,10 @@ export const erpClient = {
       }
     }
 
-    if (staticHostDetected && currentMode === 'firebase' && rtdbApprovedReq) {
+    if (staticHostDetected && currentMode === 'firebase') {
+      if (!rtdbApprovedReq) {
+        throw new Error('Could not find this customer subscription in Firebase Realtime Database.');
+      }
       const refreshed = await this.getState();
       if (rtdbUpdatedAccount) {
         refreshed.users = mergeUsersMap(refreshed.users, {
@@ -1939,6 +1957,9 @@ export const erpClient = {
           state: refreshed,
         };
       }
+      if (isStaticApiUnavailable(apiErr)) {
+        throw new Error('Could not approve payment right now. Please refresh and sign in again.');
+      }
       throw apiErr;
     }
   },
@@ -1975,7 +1996,10 @@ export const erpClient = {
       }
     }
 
-    if (staticHostDetected && currentMode === 'firebase' && rtdbRejectedReq) {
+    if (staticHostDetected && currentMode === 'firebase') {
+      if (!rtdbRejectedReq) {
+        throw new Error('Could not find this payment request in Firebase Realtime Database.');
+      }
       const refreshed = await this.getState();
       refreshed.subscriptionPaymentRequests = {
         ...(refreshed.subscriptionPaymentRequests || {}),
@@ -2007,6 +2031,9 @@ export const erpClient = {
           [rtdbRejectedReq.id]: rtdbRejectedReq,
         };
         return { request: rtdbRejectedReq, state: refreshed };
+      }
+      if (isStaticApiUnavailable(apiErr)) {
+        throw new Error('Could not reject payment right now. Please refresh and sign in again.');
       }
       throw apiErr;
     }
