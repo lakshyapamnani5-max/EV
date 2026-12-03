@@ -6,6 +6,8 @@ import {
   ArrowLeftRight,
   Landmark,
   Plus,
+  Receipt,
+  ShieldAlert,
 } from 'lucide-react';
 import { useErp } from '../../contexts/ErpContext';
 import { erpClient } from '../../services/database/client';
@@ -21,7 +23,12 @@ import {
   Select,
 } from '../../components/ui/primitives';
 import { formatDateIN, formatINR, generateId, todayISO } from '../../utils/format';
-import type { BusinessDatabaseState, ExpenseAccountCode, MoneyCategory } from '../../types';
+import type {
+  BusinessDatabaseState,
+  ExpenseAccountCode,
+  ExpenseCategoryLabel,
+  MoneyCategory,
+} from '../../types';
 
 const RECEIVE_CATEGORIES: MoneyCategory[] = [
   'Customer Payment',
@@ -41,10 +48,21 @@ const PAY_CATEGORIES: MoneyCategory[] = [
 ];
 
 export function MoneyPage() {
-  const { state, setStateDirectly, notify } = useErp();
+  const { user, state, setStateDirectly, notify } = useErp();
   const [searchParams, setSearchParams] = useSearchParams();
-  const [filterMode, setFilterMode] = useState<'ALL' | 'Cash' | 'Bank' | 'Expense'>('ALL');
-  const [modalKind, setModalKind] = useState<null | 'receive' | 'pay' | 'cash_to_bank' | 'bank_to_cash' | 'add_cash_bank'>(null);
+  const [filterMode, setFilterMode] = useState<'ALL' | 'Cash' | 'Bank' | 'Expense' | 'Drawings'>(
+    'ALL'
+  );
+  const [modalKind, setModalKind] = useState<
+    | null
+    | 'receive'
+    | 'pay'
+    | 'expense'
+    | 'owner_withdrawal'
+    | 'cash_to_bank'
+    | 'bank_to_cash'
+    | 'add_cash_bank'
+  >(null);
   const [submitting, setSubmitting] = useState(false);
 
   const [form, setForm] = useState({
@@ -54,6 +72,9 @@ export function MoneyPage() {
     amount: '',
     partyId: '',
     expenseAccountCode: '5600' as ExpenseAccountCode,
+    reason: '',
+    ownerEmail: '',
+    ownerPassword: '',
     description: '',
   });
 
@@ -74,6 +95,8 @@ export function MoneyPage() {
         category: 'Customer Payment',
         partyId: prePartyId,
         mode: 'Cash',
+        reason: '',
+        ownerPassword: '',
       }));
       setModalKind('receive');
       setSearchParams({}, { replace: true });
@@ -83,6 +106,8 @@ export function MoneyPage() {
         category: prePartyId ? 'Supplier Payment' : 'Expense',
         partyId: prePartyId,
         mode: 'Bank',
+        reason: '',
+        ownerPassword: '',
       }));
       setModalKind('pay');
       setSearchParams({}, { replace: true });
@@ -108,8 +133,14 @@ export function MoneyPage() {
       .filter((t) => {
         if (filterMode === 'ALL') return true;
         if (filterMode === 'Expense') return t.category === 'Expense';
-        if (filterMode === 'Cash') return t.mode === 'Cash' || t.category === 'Cash to Bank' || t.category === 'Bank to Cash';
-        return t.mode !== 'Cash' || t.category === 'Cash to Bank' || t.category === 'Bank to Cash';
+        if (filterMode === 'Drawings') return t.category === 'Owner Withdrawal';
+        if (filterMode === 'Cash')
+          return (
+            t.mode === 'Cash' || t.category === 'Cash to Bank' || t.category === 'Bank to Cash'
+          );
+        return (
+          t.mode !== 'Cash' || t.category === 'Cash to Bank' || t.category === 'Bank to Cash'
+        );
       })
       .sort((a, b) => b.createdAt - a.createdAt);
   }, [state, filterMode]);
@@ -129,7 +160,9 @@ export function MoneyPage() {
     .filter((p) => p.currentBalance < 0)
     .reduce((s, p) => s + Math.abs(p.currentBalance), 0);
 
-  const openModal = (kind: 'receive' | 'pay' | 'cash_to_bank' | 'bank_to_cash') => {
+  const openModal = (
+    kind: 'receive' | 'pay' | 'expense' | 'owner_withdrawal' | 'cash_to_bank' | 'bank_to_cash'
+  ) => {
     if (kind === 'receive') {
       setForm({
         date: todayISO(),
@@ -138,16 +171,48 @@ export function MoneyPage() {
         amount: '',
         partyId: '',
         expenseAccountCode: '5600',
+        reason: '',
+        ownerEmail: '',
+        ownerPassword: '',
         description: '',
       });
-    } else if (kind === 'pay') {
+    } else if (kind === 'expense') {
       setForm({
         date: todayISO(),
         category: 'Expense',
         mode: 'Cash',
         amount: '',
         partyId: '',
+        expenseAccountCode: '5400',
+        reason: '',
+        ownerEmail: '',
+        ownerPassword: '',
+        description: '',
+      });
+    } else if (kind === 'owner_withdrawal') {
+      setForm({
+        date: todayISO(),
+        category: 'Owner Withdrawal',
+        mode: 'Cash',
+        amount: '',
+        partyId: '',
         expenseAccountCode: '5600',
+        reason: '',
+        ownerEmail: user?.email || '',
+        ownerPassword: '',
+        description: '',
+      });
+    } else if (kind === 'pay') {
+      setForm({
+        date: todayISO(),
+        category: 'Supplier Payment',
+        mode: 'Bank',
+        amount: '',
+        partyId: '',
+        expenseAccountCode: '5600',
+        reason: '',
+        ownerEmail: user?.email || '',
+        ownerPassword: '',
         description: '',
       });
     } else if (kind === 'cash_to_bank') {
@@ -158,6 +223,9 @@ export function MoneyPage() {
         amount: '',
         partyId: '',
         expenseAccountCode: '5600',
+        reason: '',
+        ownerEmail: '',
+        ownerPassword: '',
         description: 'Cash deposited into dealership bank account',
       });
     } else {
@@ -168,6 +236,9 @@ export function MoneyPage() {
         amount: '',
         partyId: '',
         expenseAccountCode: '5600',
+        reason: '',
+        ownerEmail: '',
+        ownerPassword: '',
         description: 'Cash withdrawn from dealership bank account',
       });
     }
@@ -183,23 +254,60 @@ export function MoneyPage() {
     'Advance Received',
   ].includes(form.category);
 
+  const isExpenseFlow = modalKind === 'expense' || form.category === 'Expense';
+  const isOwnerWithdrawalFlow =
+    modalKind === 'owner_withdrawal' || form.category === 'Owner Withdrawal';
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isExpenseFlow && !form.reason.trim()) {
+      notify('error', 'Expense reason is mandatory.');
+      return;
+    }
+    if (isOwnerWithdrawalFlow) {
+      if (!form.reason.trim()) {
+        notify('error', 'Owner withdrawal reason is mandatory.');
+        return;
+      }
+      if (!form.ownerPassword.trim()) {
+        notify('error', 'Owner authentication password / passcode is required.');
+        return;
+      }
+    }
+
+    const expMeta = EXPENSE_ACCOUNTS.find((a) => a.code === form.expenseAccountCode);
+
     setSubmitting(true);
     try {
       const res = (await erpClient.recordMoney({
         operationId: generateId('op_mon'),
         date: form.date,
-        category: form.category,
+        category: isExpenseFlow
+          ? 'Expense'
+          : isOwnerWithdrawalFlow
+          ? 'Owner Withdrawal'
+          : form.category,
         mode: form.mode,
         amount: Number(form.amount),
         partyId: needsParty ? form.partyId : undefined,
-        expenseAccountCode: form.category === 'Expense' ? form.expenseAccountCode : undefined,
-        description: form.description,
+        expenseAccountCode: isExpenseFlow ? form.expenseAccountCode : undefined,
+        expenseCategory: isExpenseFlow
+          ? ((expMeta?.category || 'Other') as ExpenseCategoryLabel)
+          : undefined,
+        reason: form.reason.trim() || undefined,
+        ownerEmail: isOwnerWithdrawalFlow ? form.ownerEmail.trim() || user?.email : undefined,
+        ownerPassword: isOwnerWithdrawalFlow ? form.ownerPassword : undefined,
+        description:
+          form.description.trim() ||
+          form.reason.trim() ||
+          (isExpenseFlow ? `${expMeta?.category || 'Expense'}` : form.category),
       })) as { state?: BusinessDatabaseState };
 
       if (res.state) setStateDirectly(res.state);
-      notify('success', `${form.category} recorded — cash/bank & ledgers updated.`);
+      notify(
+        'success',
+        `${isOwnerWithdrawalFlow ? 'Owner Withdrawal' : isExpenseFlow ? 'Expense' : form.category} recorded — cash/bank & ledgers updated.`
+      );
       setModalKind(null);
     } catch (err) {
       notify('error', (err as Error).message);
@@ -249,7 +357,7 @@ export function MoneyPage() {
 
   return (
     <div className="space-y-6">
-      {/* 4 Live Balance Cards (Read-only, derived from double-entry journal) */}
+      {/* 4 Live Balance Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <Card className="p-5 flex flex-col justify-between">
           <div>
@@ -331,7 +439,7 @@ export function MoneyPage() {
         </Card>
       </div>
 
-      {/* 5 Quick Actions */}
+      {/* Filters & Quick Actions */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <SegmentedTabs
           value={filterMode}
@@ -341,6 +449,7 @@ export function MoneyPage() {
             { id: 'Cash', label: 'Cashbook' },
             { id: 'Bank', label: 'Bankbook' },
             { id: 'Expense', label: 'Expenses' },
+            { id: 'Drawings', label: 'Owner Drawings' },
           ]}
         />
 
@@ -368,6 +477,14 @@ export function MoneyPage() {
             <ArrowUpRight className="h-4 w-4 text-[#DC2626]" />
             <span>Pay Money</span>
           </Button>
+          <Button variant="secondary" onClick={() => openModal('expense')}>
+            <Receipt className="h-4 w-4 text-[#C2410C]" />
+            <span>Add Expense</span>
+          </Button>
+          <Button variant="secondary" onClick={() => openModal('owner_withdrawal')}>
+            <ShieldAlert className="h-4 w-4 text-[#9A3412]" />
+            <span>Owner Withdrawal</span>
+          </Button>
           <Button variant="secondary" onClick={() => openModal('cash_to_bank')}>
             <Landmark className="h-4 w-4" />
             <span>Cash to Bank</span>
@@ -388,7 +505,7 @@ export function MoneyPage() {
                 <th className="py-3 px-5">Date</th>
                 <th className="py-3 px-4">Ref</th>
                 <th className="py-3 px-4">Category</th>
-                <th className="py-3 px-4">Party / Description</th>
+                <th className="py-3 px-4">Party / Description &amp; Reason</th>
                 <th className="py-3 px-4">Mode</th>
                 <th className="py-3 px-5 text-right">Amount</th>
               </tr>
@@ -410,7 +527,10 @@ export function MoneyPage() {
                       {t.referenceNumber}
                     </td>
                     <td className="py-3.5 px-4 text-xs font-medium text-[#171717]">
-                      {t.category}
+                      <p>{t.category}</p>
+                      {t.expenseCategory && (
+                        <p className="text-[11px] text-[#C2410C]">{t.expenseCategory}</p>
+                      )}
                     </td>
                     <td className="py-3.5 px-4 text-xs text-[#525252]">
                       {t.partyName ? (
@@ -420,6 +540,9 @@ export function MoneyPage() {
                         </>
                       ) : (
                         t.description
+                      )}
+                      {t.reason && (
+                        <p className="text-[11px] text-[#737373]">Reason: {t.reason}</p>
                       )}
                     </td>
                     <td className="py-3.5 px-4 text-xs text-[#525252]">{t.mode}</td>
@@ -443,20 +566,28 @@ export function MoneyPage() {
         </div>
       </Card>
 
-      {/* Money Transaction Modal */}
+      {/* Receive / Pay / Expense / Owner Withdrawal / Contra Modal */}
       <DialogModal
-        open={Boolean(modalKind)}
+        open={Boolean(modalKind) && modalKind !== 'add_cash_bank'}
         onClose={() => setModalKind(null)}
         title={
           modalKind === 'receive'
             ? 'Receive Money'
+            : modalKind === 'expense'
+            ? 'Add Business Expense'
+            : modalKind === 'owner_withdrawal'
+            ? 'Owner Withdrawal (Authorised)'
             : modalKind === 'pay'
-            ? 'Pay Money / Record Expense'
+            ? 'Pay Money'
             : modalKind === 'cash_to_bank'
             ? 'Transfer: Cash to Bank'
             : 'Transfer: Bank to Cash'
         }
-        description="Automatically updates account balance, party ledger, and double-entry books."
+        description={
+          isOwnerWithdrawalFlow
+            ? 'Debits Owner Drawings (3002), reduces Cash/Bank, and is NEVER counted as a business expense.'
+            : 'Automatically updates account balance, party ledger, and double-entry books.'
+        }
         maxWidthClass="max-w-lg"
       >
         <form onSubmit={handleSubmit} className="space-y-4">
@@ -491,7 +622,10 @@ export function MoneyPage() {
               </div>
             )}
 
-            {(modalKind === 'receive' || modalKind === 'pay') && (
+            {(modalKind === 'receive' ||
+              modalKind === 'pay' ||
+              modalKind === 'expense' ||
+              modalKind === 'owner_withdrawal') && (
               <div>
                 <Label htmlFor="mon-mode">Account / Mode</Label>
                 <Select
@@ -534,7 +668,7 @@ export function MoneyPage() {
                   value={form.partyId}
                   onChange={(e) => setForm({ ...form, partyId: e.target.value })}
                 >
-                  <option value="">Choose Customer / Supplier / Other...</option>
+                  <option value="">Choose Customer / Dealer / Supplier / Other...</option>
                   {parties.map((p) => (
                     <option key={p.id} value={p.id}>
                       {p.name} ({p.category})
@@ -544,9 +678,9 @@ export function MoneyPage() {
               </div>
             )}
 
-            {form.category === 'Expense' && (
+            {isExpenseFlow && (
               <div className="sm:col-span-2">
-                <Label htmlFor="mon-exp">Expense Head</Label>
+                <Label htmlFor="mon-exp">Expense Category</Label>
                 <Select
                   id="mon-exp"
                   value={form.expenseAccountCode}
@@ -559,10 +693,52 @@ export function MoneyPage() {
                 >
                   {EXPENSE_ACCOUNTS.map((e) => (
                     <option key={e.code} value={e.code}>
-                      {e.label}
+                      {e.category} — {e.label}
                     </option>
                   ))}
                 </Select>
+              </div>
+            )}
+
+            {(isExpenseFlow || isOwnerWithdrawalFlow) && (
+              <div className="sm:col-span-2">
+                <Label htmlFor="mon-reason">Reason (Mandatory) *</Label>
+                <Input
+                  id="mon-reason"
+                  required
+                  value={form.reason}
+                  onChange={(e) => setForm({ ...form, reason: e.target.value })}
+                />
+              </div>
+            )}
+
+            {isOwnerWithdrawalFlow && (
+              <div className="sm:col-span-2 p-3 rounded-lg bg-[#FFF7ED] border border-[#FED7AA] space-y-3">
+                <p className="text-xs font-semibold text-[#9A3412]">
+                  Owner Authentication Required
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <Label htmlFor="mon-oemail">Owner Email</Label>
+                    <Input
+                      id="mon-oemail"
+                      type="email"
+                      required
+                      value={form.ownerEmail}
+                      onChange={(e) => setForm({ ...form, ownerEmail: e.target.value })}
+                    />
+                  </div>
+                  <div>
+                    <Label htmlFor="mon-opass">Owner Password / Security Passcode</Label>
+                    <Input
+                      id="mon-opass"
+                      type="password"
+                      required
+                      value={form.ownerPassword}
+                      onChange={(e) => setForm({ ...form, ownerPassword: e.target.value })}
+                    />
+                  </div>
+                </div>
               </div>
             )}
 
@@ -570,7 +746,7 @@ export function MoneyPage() {
               <Label htmlFor="mon-desc">Description / Note</Label>
               <Input
                 id="mon-desc"
-                required
+                required={!isExpenseFlow && !isOwnerWithdrawalFlow}
                 value={form.description}
                 onChange={(e) => setForm({ ...form, description: e.target.value })}
               />
@@ -592,7 +768,7 @@ export function MoneyPage() {
       <DialogModal
         open={modalKind === 'add_cash_bank'}
         onClose={() => setModalKind(null)}
-        title="Add Cash &amp; Bank Balance"
+        title="Add Cash & Bank Balance"
         description="Add cash in hand, bank deposit, starting balance, or capital fund to your dealership."
         maxWidthClass="max-w-lg"
       >
@@ -655,7 +831,9 @@ export function MoneyPage() {
               <Input
                 id="ab-desc"
                 value={addBalanceForm.description}
-                onChange={(e) => setAddBalanceForm({ ...addBalanceForm, description: e.target.value })}
+                onChange={(e) =>
+                  setAddBalanceForm({ ...addBalanceForm, description: e.target.value })
+                }
               />
             </div>
           </div>
@@ -665,7 +843,7 @@ export function MoneyPage() {
               Cancel
             </Button>
             <Button type="submit" disabled={submitting}>
-              {submitting ? 'Adding...' : 'Save &amp; Add Balance'}
+              {submitting ? 'Adding...' : 'Save & Add Balance'}
             </Button>
           </div>
         </form>

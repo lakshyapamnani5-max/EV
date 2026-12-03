@@ -1,15 +1,24 @@
 import { deleteApp, initializeApp } from 'firebase/app';
 import {
+  EmailAuthProvider,
   createUserWithEmailAndPassword,
   getAuth,
+  reauthenticateWithCredential,
   sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signOut,
   updatePassword,
 } from 'firebase/auth';
 import { get, onDisconnect, onValue, ref, remove, runTransaction, set } from 'firebase/database';
+import { getDownloadURL, ref as storageRef, uploadBytes } from 'firebase/storage';
 import { DEFAULT_BRANCH_ID, DEFAULT_BUSINESS_ID, ROLE_DEFAULT_PERMISSIONS } from '../../constants';
-import type { BusinessDatabaseState, UserAccount, UserRole } from '../../types';
+import type {
+  BusinessDatabaseState,
+  InvoiceSeriesType,
+  PurchaseAttachmentRecord,
+  UserAccount,
+  UserRole,
+} from '../../types';
 import { firebaseConfig, getFirebaseServices, isFirebaseConfigured } from '../firebase/config';
 import { createEmptyBusinessState } from './seed';
 import {
@@ -17,17 +26,24 @@ import {
   addVehicleRecord,
   adjustSparePartDamage,
   appendAuditLog,
+  removeStockWithAuthorization,
 } from '../inventory/engine';
 import {
   addCashAndBankBalances,
+  attachOrReplacePurchasePdf,
+  createCreditNote,
   createParty,
+  dispatchStockToDealer,
+  getNextInvoiceNumberPreview,
   importOpeningBalances,
   processPurchase,
   processSaleInvoice,
   recordMoneyTransaction,
+  returnDealerStock,
   returnPurchase,
   reverseSaleInvoice,
   submitDailyClosing,
+  updatePartyKycOrDetails,
 } from '../billing/engine';
 import {
   applySubscriptionPayment,
@@ -304,11 +320,16 @@ async function runFirebaseBusinessMutation(
     copy.users = copy.users || {};
     copy.vehicles = copy.vehicles || {};
     copy.spareParts = copy.spareParts || {};
+    copy.stockLots = copy.stockLots || {};
     copy.stockMovements = copy.stockMovements || {};
+    copy.stockAdjustments = copy.stockAdjustments || {};
     copy.parties = copy.parties || {};
+    copy.customerKyc = copy.customerKyc || {};
     copy.partyLedgers = copy.partyLedgers || {};
     copy.purchases = copy.purchases || {};
     copy.sales = copy.sales || {};
+    copy.creditNotes = copy.creditNotes || {};
+    copy.dealerAssignments = copy.dealerAssignments || {};
     copy.payments = copy.payments || {};
     copy.journalEntries = copy.journalEntries || {};
     copy.dailyClosings = copy.dailyClosings || {};
@@ -319,11 +340,13 @@ async function runFirebaseBusinessMutation(
       chassisToVehicleId: {},
       motorToVehicleId: {},
       skuToSparePartId: {},
+      invoiceNumbers: {},
       operationIds: {},
     };
     copy.indexes.chassisToVehicleId = copy.indexes.chassisToVehicleId || {};
     copy.indexes.motorToVehicleId = copy.indexes.motorToVehicleId || {};
     copy.indexes.skuToSparePartId = copy.indexes.skuToSparePartId || {};
+    copy.indexes.invoiceNumbers = copy.indexes.invoiceNumbers || {};
     copy.indexes.operationIds = copy.indexes.operationIds || {};
 
     try {
@@ -351,11 +374,16 @@ function normalizeRtdbState(raw: Partial<BusinessDatabaseState>): BusinessDataba
     users: hasRawUsers ? (raw.users as Record<string, UserAccount>) : base.users,
     vehicles: raw.vehicles || {},
     spareParts: raw.spareParts || {},
+    stockLots: raw.stockLots || {},
     stockMovements: raw.stockMovements || {},
+    stockAdjustments: raw.stockAdjustments || {},
     parties: raw.parties || {},
+    customerKyc: raw.customerKyc || {},
     partyLedgers: raw.partyLedgers || {},
     purchases: raw.purchases || {},
     sales: raw.sales || {},
+    creditNotes: raw.creditNotes || {},
+    dealerAssignments: raw.dealerAssignments || {},
     payments: raw.payments || {},
     journalEntries: raw.journalEntries || {},
     dailyClosings: raw.dailyClosings || {},
@@ -368,9 +396,46 @@ function normalizeRtdbState(raw: Partial<BusinessDatabaseState>): BusinessDataba
       chassisToVehicleId: raw.indexes?.chassisToVehicleId || {},
       motorToVehicleId: raw.indexes?.motorToVehicleId || {},
       skuToSparePartId: raw.indexes?.skuToSparePartId || {},
+      invoiceNumbers: raw.indexes?.invoiceNumbers || {},
       operationIds: raw.indexes?.operationIds || {},
     },
   };
+}
+
+/**
+ * Reauthenticates against Firebase Auth using owner email & password without storing plain-text credentials.
+ */
+async function verifyFirebaseOwnerCredential(
+  ownerEmail: string,
+  ownerPassword: string
+): Promise<{ uid: string; email: string }> {
+  const services = getFirebaseServices();
+  if (!services) throw new Error('Firebase Auth is not configured.');
+  const cleanEmail = ownerEmail.trim().toLowerCase();
+  const cleanPass = String(ownerPassword || '');
+  if (!cleanEmail || !cleanPass) {
+    throw new Error('Owner email and password are required for authorization.');
+  }
+
+  if (
+    services.auth.currentUser &&
+    services.auth.currentUser.email?.toLowerCase() === cleanEmail
+  ) {
+    const credential = EmailAuthProvider.credential(cleanEmail, cleanPass);
+    await reauthenticateWithCredential(services.auth.currentUser, credential);
+    return { uid: services.auth.currentUser.uid, email: cleanEmail };
+  }
+
+  const secondaryApp = initializeApp(firebaseConfig, `owner_auth_${Date.now()}`);
+  try {
+    const secondaryAuth = getAuth(secondaryApp);
+    const cred = await signInWithEmailAndPassword(secondaryAuth, cleanEmail, cleanPass);
+    const uid = cred.user.uid;
+    await signOut(secondaryAuth).catch(() => {});
+    return { uid, email: cleanEmail };
+  } finally {
+    await deleteApp(secondaryApp).catch(() => {});
+  }
 }
 
 export const erpClient = {
@@ -709,16 +774,20 @@ export const erpClient = {
           colour: String(payload.colour || ''),
           chassisNumber: String(payload.chassisNumber || ''),
           motorNumber: String(payload.motorNumber || ''),
+          controllerNumber: String(payload.controllerNumber || ''),
           batterySerialNumber: String(payload.batterySerialNumber || ''),
+          chargerSerialNumber: String(payload.chargerSerialNumber || ''),
           purchaseCost: Number(payload.purchaseCost || 0),
           additionalLandedCost: Number(payload.additionalLandedCost || 0),
           sellingPrice: Number(payload.sellingPrice || 0),
           hsnCode: String(payload.hsnCode || '87116010'),
           gstRate: Number(payload.gstRate ?? 5),
+          gstInclusive: Boolean(payload.gstInclusive),
           supplierId: sup ? sup.id : 'opening',
           supplierName: sup ? sup.name : 'Direct Intake',
           purchaseDate: String(payload.purchaseDate || ''),
           warrantyMonths: Number(payload.warrantyMonths ?? 36),
+          status: payload.status as never,
           paymentMode: payload.paymentMode as never,
           isOpeningStock: Boolean(payload.isOpeningStock ?? true),
         });
@@ -733,13 +802,18 @@ export const erpClient = {
         const sup = ws.parties[String(payload.supplierId || '')];
         addSparePartRecord(ws, actor, {
           branchId: actor.branchId || DEFAULT_BRANCH_ID,
+          productCategory: payload.productCategory as never,
           name: String(payload.name || ''),
           sku: String(payload.sku || ''),
           barcode: payload.barcode ? String(payload.barcode) : undefined,
           category: String(payload.category || 'General'),
           brand: String(payload.brand || 'OEM'),
+          model: payload.model ? String(payload.model) : undefined,
+          serialNumber: payload.serialNumber ? String(payload.serialNumber) : undefined,
+          description: payload.description ? String(payload.description) : undefined,
           hsnCode: String(payload.hsnCode || '87141090'),
           gstRate: Number(payload.gstRate ?? 18),
+          gstInclusive: Boolean(payload.gstInclusive),
           unit: (payload.unit as 'Piece') || 'Piece',
           purchasePrice: Number(payload.purchasePrice || 0),
           sellingPrice: Number(payload.sellingPrice || 0),
@@ -754,12 +828,53 @@ export const erpClient = {
     return apiRequest('/api/spare-parts', { method: 'POST', body: payload });
   },
 
+  async removeStockWithAuthorization(payload: {
+    operationId?: string;
+    itemType: 'vehicle' | 'spare_part';
+    itemId: string;
+    lotId?: string;
+    quantity: number;
+    reason: 'Defective' | 'Damaged' | 'Missing' | 'Warranty Claim' | 'Other';
+    description: string;
+    date: string;
+    ownerEmail: string;
+    ownerPassword: string;
+  }) {
+    if (currentMode === 'firebase') {
+      const authRes = await verifyFirebaseOwnerCredential(payload.ownerEmail, payload.ownerPassword);
+      return runFirebaseBusinessMutation((ws, actor) => {
+        const ownerUser = Object.values(ws.users || {}).find(
+          (u) => u.email.toLowerCase() === authRes.email && (u.role === 'owner' || u.isPlatformAdmin)
+        );
+        if (!ownerUser) {
+          throw new Error('Authenticated user does not hold an active Owner role.');
+        }
+        removeStockWithAuthorization(ws, actor, {
+          operationId: payload.operationId || generateId('op_rem'),
+          branchId: actor.branchId || DEFAULT_BRANCH_ID,
+          itemType: payload.itemType,
+          itemId: payload.itemId,
+          lotId: payload.lotId,
+          quantity: payload.quantity,
+          reason: payload.reason,
+          description: payload.description,
+          date: payload.date,
+          ownerAuthorized: true,
+          authorizedByUid: ownerUser.uid,
+          authorizedByEmail: ownerUser.email,
+        });
+      });
+    }
+    return apiRequest('/api/stock/remove', { method: 'POST', body: payload });
+  },
+
   async adjustDamage(payload: Record<string, unknown>) {
     if (currentMode === 'firebase') {
       return runFirebaseBusinessMutation((ws, actor) => {
         adjustSparePartDamage(ws, actor, {
           branchId: actor.branchId || DEFAULT_BRANCH_ID,
           sparePartId: String(payload.sparePartId || ''),
+          lotId: payload.lotId ? String(payload.lotId) : undefined,
           damagedQty: Number(payload.damagedQty || 0),
           reason: String(payload.reason || ''),
         });
@@ -770,22 +885,118 @@ export const erpClient = {
 
   async createParty(payload: Record<string, unknown>) {
     if (currentMode === 'firebase') {
-      return runFirebaseBusinessMutation((ws, actor) => {
-        createParty(ws, actor, {
+      let createdPartyId = '';
+      const res = await runFirebaseBusinessMutation((ws, actor) => {
+        const p = createParty(ws, actor, {
           branchId: actor.branchId || DEFAULT_BRANCH_ID,
           name: String(payload.name || ''),
           category: (payload.category as 'Customer') || 'Customer',
           mobile: String(payload.mobile || ''),
           address: String(payload.address || ''),
           gstin: payload.gstin ? String(payload.gstin) : undefined,
+          aadhaarNumber: payload.aadhaarNumber ? String(payload.aadhaarNumber) : undefined,
+          panNumber: payload.panNumber ? String(payload.panNumber) : undefined,
           state: payload.state ? String(payload.state) : undefined,
           stateCode: payload.stateCode ? String(payload.stateCode) : undefined,
           openingBalance: Number(payload.openingBalance || 0),
           notes: payload.notes ? String(payload.notes) : undefined,
         });
+        createdPartyId = p.id;
       });
+      return { ...res, party: res.state.parties[createdPartyId] };
     }
     return apiRequest('/api/parties', { method: 'POST', body: payload });
+  },
+
+  async updatePartyDetails(partyId: string, payload: Record<string, unknown>) {
+    if (currentMode === 'firebase') {
+      return runFirebaseBusinessMutation((ws, actor) => {
+        updatePartyKycOrDetails(ws, actor, partyId, {
+          name: payload.name ? String(payload.name) : undefined,
+          mobile: payload.mobile ? String(payload.mobile) : undefined,
+          address: payload.address ? String(payload.address) : undefined,
+          gstin: payload.gstin !== undefined ? String(payload.gstin) : undefined,
+          aadhaarNumber: payload.aadhaarNumber !== undefined ? String(payload.aadhaarNumber) : undefined,
+          panNumber: payload.panNumber !== undefined ? String(payload.panNumber) : undefined,
+        });
+      });
+    }
+    return apiRequest(`/api/parties/${encodeURIComponent(partyId)}`, { method: 'PATCH', body: payload });
+  },
+
+  async getCustomerKyc(partyId: string) {
+    if (currentMode === 'firebase') {
+      const services = getFirebaseServices();
+      if (!services) return { kyc: null };
+      const snap = await get(ref(services.rtdb, `${getBusinessPath()}/customerKyc/${partyId}`));
+      return { kyc: snap.exists() ? snap.val() : null };
+    }
+    return apiRequest(`/api/parties/${encodeURIComponent(partyId)}/kyc`);
+  },
+
+  async uploadPurchasePdf(file: File, purchaseIdHint = 'draft'): Promise<PurchaseAttachmentRecord> {
+    if (file.size > 15 * 1024 * 1024) {
+      throw new Error('PDF attachment must be smaller than 15 MB.');
+    }
+
+    if (currentMode === 'firebase') {
+      const services = getFirebaseServices();
+      if (services?.storage && services.auth.currentUser) {
+        try {
+          const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
+          const storagePath = `${getBusinessPath()}/purchases/${purchaseIdHint}/${Date.now()}_${safeName}`;
+          const sRef = storageRef(services.storage, storagePath);
+          await uploadBytes(sRef, file, { contentType: 'application/pdf' });
+          const downloadUrl = await getDownloadURL(sRef);
+          return {
+            fileName: file.name,
+            contentType: 'application/pdf',
+            sizeBytes: file.size,
+            storagePath,
+            downloadUrl,
+            uploadedAt: Date.now(),
+            uploadedBy: services.auth.currentUser.email || 'user',
+            version: 1,
+          };
+        } catch (err) {
+          console.warn('Firebase Storage upload fallback:', err);
+        }
+      }
+    }
+
+    // Express server upload fallback for local dev or static fallback
+    const base64Data = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(new Error('Failed to read PDF file.'));
+      reader.readAsDataURL(file);
+    });
+
+    const res = await apiRequest<Omit<PurchaseAttachmentRecord, 'version'>>('/api/purchases/upload-pdf', {
+      method: 'POST',
+      body: { fileName: file.name, base64Data },
+    });
+    return { ...res, version: 1 };
+  },
+
+  async attachOrReplacePurchasePdf(purchaseId: string, attachment: PurchaseAttachmentRecord) {
+    if (currentMode === 'firebase') {
+      return runFirebaseBusinessMutation((ws, actor) => {
+        attachOrReplacePurchasePdf(ws, actor, purchaseId, {
+          fileName: attachment.fileName,
+          contentType: attachment.contentType,
+          sizeBytes: attachment.sizeBytes,
+          storagePath: attachment.storagePath,
+          downloadUrl: attachment.downloadUrl,
+          uploadedAt: attachment.uploadedAt,
+          uploadedBy: attachment.uploadedBy,
+        });
+      });
+    }
+    return apiRequest(`/api/purchases/${encodeURIComponent(purchaseId)}/attachment`, {
+      method: 'POST',
+      body: attachment,
+    });
   },
 
   async createPurchase(payload: Record<string, unknown>) {
@@ -794,9 +1005,15 @@ export const erpClient = {
         processPurchase(ws, actor, {
           operationId: String(payload.operationId || generateId('op_pur')),
           branchId: actor.branchId || DEFAULT_BRANCH_ID,
+          purchaseCategory: payload.purchaseCategory as never,
           supplierId: String(payload.supplierId || ''),
           purchaseDate: String(payload.purchaseDate || ''),
           invoiceRef: payload.invoiceRef ? String(payload.invoiceRef) : undefined,
+          attachment: payload.attachment as never,
+          sparesCombinedAmount: Number(payload.sparesCombinedAmount || 0),
+          sparesGstInclusive: Boolean(payload.sparesGstInclusive),
+          sparesGstRate: payload.sparesGstRate !== undefined ? Number(payload.sparesGstRate) : undefined,
+          sparesParticulars: (payload.sparesParticulars as never[]) || undefined,
           transportCharges: Number(payload.transportCharges || 0),
           otherCharges: Number(payload.otherCharges || 0),
           paymentMethod: (payload.paymentMethod as 'Credit') || 'Credit',
@@ -823,25 +1040,115 @@ export const erpClient = {
     });
   },
 
+  async getNextInvoiceNumber(series: InvoiceSeriesType, localState?: BusinessDatabaseState | null) {
+    if (localState) {
+      return { invoiceNumber: getNextInvoiceNumberPreview(localState, series) };
+    }
+    return apiRequest<{ invoiceNumber: string }>(`/api/sales/next-number?series=${encodeURIComponent(series)}`);
+  },
+
   async createSale(payload: Record<string, unknown>) {
     if (currentMode === 'firebase') {
-      return runFirebaseBusinessMutation((ws, actor) => {
-        processSaleInvoice(ws, actor, {
+      let createdId = '';
+      const res = await runFirebaseBusinessMutation((ws, actor) => {
+        const out = processSaleInvoice(ws, actor, {
           operationId: String(payload.operationId || generateId('op_inv')),
           branchId: actor.branchId || DEFAULT_BRANCH_ID,
           customerId: String(payload.customerId || ''),
           invoiceType: payload.invoiceType === 'NON_GST' ? 'NON_GST' : 'GST',
+          invoiceSeries: payload.invoiceSeries as never,
+          transactionType: (payload.transactionType as never) || 'REGULAR',
+          customInvoiceNumber: payload.customInvoiceNumber
+            ? String(payload.customInvoiceNumber)
+            : undefined,
           invoiceDate: String(payload.invoiceDate || ''),
           paymentMethod: (payload.paymentMethod as 'Cash') || 'Cash',
           paidCashAmount: Number(payload.paidCashAmount || 0),
           paidBankAmount: Number(payload.paidBankAmount || 0),
+          dealerCommission: Number(payload.dealerCommission || 0),
           status: payload.status === 'Draft' ? 'Draft' : 'Finalized',
+          additionalParticulars: (payload.additionalParticulars as string[]) || undefined,
+          sparesCombinedAmount: Number(payload.sparesCombinedAmount || 0),
+          sparesGstInclusive: Boolean(payload.sparesGstInclusive),
+          sparesGstRate: payload.sparesGstRate !== undefined ? Number(payload.sparesGstRate) : undefined,
+          sparesParticulars: (payload.sparesParticulars as never[]) || undefined,
+          customerUpdates: (payload.customerUpdates as never) || undefined,
           notes: payload.notes ? String(payload.notes) : undefined,
           items: (payload.items as never[]) || [],
         });
+        createdId = out.invoice.id;
       });
+      return { ...res, invoice: res.state.sales[createdId] };
     }
     return apiRequest('/api/sales', { method: 'POST', body: payload });
+  },
+
+  async createCreditNote(payload: Record<string, unknown>) {
+    if (currentMode === 'firebase') {
+      let createdId = '';
+      const res = await runFirebaseBusinessMutation((ws, actor) => {
+        const out = createCreditNote(ws, actor, {
+          operationId: String(payload.operationId || generateId('op_cn')),
+          branchId: actor.branchId || DEFAULT_BRANCH_ID,
+          customerId: String(payload.customerId || ''),
+          originalInvoiceId: payload.originalInvoiceId ? String(payload.originalInvoiceId) : undefined,
+          date: String(payload.date || todayISO()),
+          type: (payload.type as never) || 'Partial',
+          reason: String(payload.reason || ''),
+          amount: Number(payload.amount || 0),
+          gstRate: payload.gstRate !== undefined ? Number(payload.gstRate) : undefined,
+          includesPhysicalReturn: Boolean(payload.includesPhysicalReturn),
+          returnedVehicleIds: (payload.returnedVehicleIds as string[]) || undefined,
+          returnedSpareItems: (payload.returnedSpareItems as never[]) || undefined,
+          refundMode: (payload.refundMode as never) || 'None',
+          refundAmount: payload.refundAmount !== undefined ? Number(payload.refundAmount) : undefined,
+        });
+        createdId = out.creditNote.id;
+      });
+      return { ...res, creditNote: res.state.creditNotes[createdId] };
+    }
+    return apiRequest('/api/credit-notes', { method: 'POST', body: payload });
+  },
+
+  async dispatchDealerStock(payload: Record<string, unknown>) {
+    if (currentMode === 'firebase') {
+      return runFirebaseBusinessMutation((ws, actor) => {
+        dispatchStockToDealer(ws, actor, {
+          operationId: String(payload.operationId || generateId('op_dlr')),
+          branchId: actor.branchId || DEFAULT_BRANCH_ID,
+          dealerId: String(payload.dealerId || ''),
+          itemType: payload.itemType === 'vehicle' ? 'vehicle' : 'spare_part',
+          itemId: String(payload.itemId || ''),
+          lotId: payload.lotId ? String(payload.lotId) : undefined,
+          quantity: Number(payload.quantity || 1),
+          dispatchDate: String(payload.dispatchDate || todayISO()),
+          agreedPrice: Number(payload.agreedPrice || 0),
+          commissionAmount: Number(payload.commissionAmount || 0),
+          advanceReceived: Number(payload.advanceReceived || 0),
+          advanceMode: (payload.advanceMode as never) || 'Cash',
+          terms: payload.terms ? String(payload.terms) : undefined,
+        });
+      });
+    }
+    return apiRequest('/api/dealer/dispatch', { method: 'POST', body: payload });
+  },
+
+  async returnDealerStock(assignmentId: string, payload?: { returnQuantity?: number; returnDate?: string; reason?: string }) {
+    if (currentMode === 'firebase') {
+      return runFirebaseBusinessMutation((ws, actor) => {
+        returnDealerStock(ws, actor, {
+          operationId: generateId('op_dret'),
+          assignmentId,
+          returnQuantity: payload?.returnQuantity,
+          returnDate: payload?.returnDate,
+          reason: payload?.reason,
+        });
+      });
+    }
+    return apiRequest(`/api/dealer/${encodeURIComponent(assignmentId)}/return`, {
+      method: 'POST',
+      body: { ...payload, operationId: generateId('op_dret') },
+    });
   },
 
   async reverseSale(
@@ -863,7 +1170,26 @@ export const erpClient = {
 
   async recordMoney(payload: Record<string, unknown>) {
     if (currentMode === 'firebase') {
+      let ownerAuthorized = false;
+      if (payload.category === 'Owner Withdrawal') {
+        const authRes = await verifyFirebaseOwnerCredential(
+          String(payload.ownerEmail || ''),
+          String(payload.ownerPassword || '')
+        );
+        if (authRes.email) ownerAuthorized = true;
+      }
       return runFirebaseBusinessMutation((ws, actor) => {
+        if (payload.category === 'Owner Withdrawal') {
+          const isValidOwner = Object.values(ws.users || {}).some(
+            (u) =>
+              u.email.toLowerCase() === String(payload.ownerEmail || '').trim().toLowerCase() &&
+              (u.role === 'owner' || u.isPlatformAdmin) &&
+              u.status === 'active'
+          );
+          if (!isValidOwner || !ownerAuthorized) {
+            throw new Error('Owner authentication required for Owner Withdrawal.');
+          }
+        }
         recordMoneyTransaction(ws, actor, {
           operationId: String(payload.operationId || generateId('op_mon')),
           branchId: actor.branchId || DEFAULT_BRANCH_ID,
@@ -873,11 +1199,24 @@ export const erpClient = {
           amount: Number(payload.amount || 0),
           partyId: payload.partyId ? String(payload.partyId) : undefined,
           expenseAccountCode: payload.expenseAccountCode as never,
+          expenseCategory: payload.expenseCategory as never,
+          reason: payload.reason ? String(payload.reason) : undefined,
+          authorizedByOwner: ownerAuthorized,
           description: String(payload.description || ''),
         });
       });
     }
     return apiRequest('/api/money', { method: 'POST', body: payload });
+  },
+
+  async configureOwnerSecurity(currentPassword: string, newPasscode: string) {
+    if (currentMode === 'firebase' && staticHostDetected) {
+      throw new Error('Owner Security Passcode setup requires Express backend or Cloud Functions.');
+    }
+    return apiRequest<{ configured: boolean; state: BusinessDatabaseState }>('/api/settings/owner-security', {
+      method: 'POST',
+      body: { currentPassword, newPasscode },
+    });
   },
 
   async addCashAndBank(payload: Record<string, unknown>) {

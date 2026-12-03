@@ -1,20 +1,31 @@
 import type {
   BusinessDatabaseState,
+  CreditNoteRecord,
+  CreditNoteType,
   DailyClosingRecord,
+  DealerStockAssignmentRecord,
   ExpenseAccountCode,
+  ExpenseCategoryLabel,
+  InvoiceSeriesType,
   MoneyCategory,
   PartyCategory,
   PartyLedgerEntry,
   PartyRecord,
   PaymentMethod,
   PaymentTransactionRecord,
+  PurchaseAttachmentRecord,
   PurchaseLineItem,
   PurchaseRecord,
   SaleInvoiceRecord,
   SaleLineItem,
+  SaleTransactionType,
+  SparesParticularItem,
+  StockCategory,
   UserAccount,
 } from '../../types';
+import { EXPENSE_ACCOUNTS } from '../../constants';
 import { generateId, normalizeIdentifier, round2, todayISO } from '../../utils/format';
+import { calculateGstLine, maskAadhaar, maskPan } from '../../utils/gst';
 import {
   buildJournalLine,
   createBalancedJournalEntry,
@@ -26,18 +37,22 @@ import {
   addVehicleRecord,
   appendAuditLog,
   calculateWeightedAverageCost,
+  createStockLotRecord,
+  deductStockFromLots,
+  ensureInventoryCollections,
+  getLotsForItem,
   pushNotification,
 } from '../inventory/engine';
 
 /**
  * Atomic transaction wrapper with rollback recovery and operationId idempotency.
- * Mirrors the trusted Firebase Cloud Functions RTDB transaction workflow.
  */
 export function runAtomicOperation<T>(
   state: BusinessDatabaseState,
   operationId: string,
   fn: (workingState: BusinessDatabaseState) => { result: T; resultId: string }
 ): { result: T; deduplicated: boolean } {
+  ensureInventoryCollections(state);
   const existing = state.indexes.operationIds[operationId];
   if (existing && existing.status === 'COMMITTED') {
     const cached =
@@ -45,15 +60,17 @@ export function runAtomicOperation<T>(
         (state.sales[existing.resultId] ||
           state.purchases[existing.resultId] ||
           state.payments[existing.resultId] ||
-          state.dailyClosings[existing.resultId])) ||
+          state.dailyClosings[existing.resultId] ||
+          state.creditNotes?.[existing.resultId] ||
+          state.dealerAssignments?.[existing.resultId])) ||
       null;
     if (cached) {
       return { result: cached as unknown as T, deduplicated: true };
     }
   }
 
-  // Deep-clone snapshot for guaranteed rollback on mid-transaction failure
   const snapshot: BusinessDatabaseState = structuredClone(state);
+  ensureInventoryCollections(snapshot);
   try {
     const { result, resultId } = fn(snapshot);
     snapshot.indexes.operationIds[operationId] = {
@@ -61,11 +78,9 @@ export function runAtomicOperation<T>(
       resultId,
       timestamp: Date.now(),
     };
-    // Commit mutated snapshot back into live state object
     Object.assign(state, snapshot);
     return { result, deduplicated: false };
   } catch (err) {
-    // Rollback: leave state completely untouched, record failed operationId for recovery audit
     state.indexes.operationIds[operationId] = {
       status: 'FAILED',
       timestamp: Date.now(),
@@ -130,15 +145,22 @@ export function createParty(
     mobile: string;
     address: string;
     gstin?: string;
+    aadhaarNumber?: string;
+    panNumber?: string;
     state?: string;
     stateCode?: string;
     openingBalance: number;
     notes?: string;
   }
 ): PartyRecord {
+  ensureInventoryCollections(state);
   const now = Date.now();
   const id = generateId('pty');
   const opening = round2(input.openingBalance || 0);
+
+  const cleanAadhaar = input.aadhaarNumber?.replace(/\s+/g, '') || '';
+  const cleanPan = input.panNumber?.trim().toUpperCase() || '';
+  const hasKyc = Boolean(cleanAadhaar || cleanPan);
 
   const party: PartyRecord = {
     id,
@@ -149,6 +171,9 @@ export function createParty(
     mobile: input.mobile.trim(),
     address: input.address.trim(),
     gstin: input.gstin?.trim().toUpperCase() || undefined,
+    aadhaarMasked: maskAadhaar(cleanAadhaar),
+    panMasked: maskPan(cleanPan),
+    hasKyc: hasKyc || undefined,
     state: input.state || state.profile.state,
     stateCode: input.stateCode || state.profile.stateCode,
     openingBalance: opening,
@@ -161,6 +186,16 @@ export function createParty(
     status: 'active',
   };
   state.parties[id] = party;
+
+  if (hasKyc) {
+    state.customerKyc[id] = {
+      partyId: id,
+      aadhaarNumber: cleanAadhaar || undefined,
+      panNumber: cleanPan || undefined,
+      updatedAt: now,
+      updatedBy: actor.uid,
+    };
+  }
 
   if (Math.abs(opening) >= 0.01) {
     addPartyLedgerEntry(state, actor.uid, {
@@ -211,28 +246,208 @@ export function createParty(
   return party;
 }
 
+export function updatePartyKycOrDetails(
+  state: BusinessDatabaseState,
+  actor: Pick<UserAccount, 'uid' | 'name' | 'role'>,
+  partyId: string,
+  updates: {
+    name?: string;
+    mobile?: string;
+    address?: string;
+    gstin?: string;
+    aadhaarNumber?: string;
+    panNumber?: string;
+  }
+): PartyRecord {
+  ensureInventoryCollections(state);
+  const party = state.parties[partyId];
+  if (!party) throw new Error('Party not found.');
+  const now = Date.now();
+
+  if (updates.name?.trim()) party.name = updates.name.trim();
+  if (updates.mobile?.trim()) party.mobile = updates.mobile.trim();
+  if (updates.address?.trim()) party.address = updates.address.trim();
+  if (updates.gstin !== undefined) {
+    party.gstin = updates.gstin.trim().toUpperCase() || undefined;
+  }
+
+  if (updates.aadhaarNumber !== undefined || updates.panNumber !== undefined) {
+    const existingKyc = state.customerKyc[partyId];
+    const nextAadhaar =
+      updates.aadhaarNumber !== undefined
+        ? updates.aadhaarNumber.replace(/\s+/g, '')
+        : existingKyc?.aadhaarNumber || '';
+    const nextPan =
+      updates.panNumber !== undefined
+        ? updates.panNumber.trim().toUpperCase()
+        : existingKyc?.panNumber || '';
+
+    party.aadhaarMasked = maskAadhaar(nextAadhaar);
+    party.panMasked = maskPan(nextPan);
+    party.hasKyc = Boolean(nextAadhaar || nextPan) || undefined;
+
+    if (nextAadhaar || nextPan) {
+      state.customerKyc[partyId] = {
+        partyId,
+        aadhaarNumber: nextAadhaar || undefined,
+        panNumber: nextPan || undefined,
+        updatedAt: now,
+        updatedBy: actor.uid,
+      };
+    }
+  }
+
+  party.updatedAt = now;
+  party.updatedBy = actor.uid;
+  return party;
+}
+
+export function getInvoicePrefixForSeries(
+  settings: BusinessDatabaseState['settings'],
+  series: InvoiceSeriesType
+): string {
+  if (series === 'GST') return settings.gstInvoicePrefix || `GST/${settings.financialYear}/`;
+  if (series === 'OWNER_NON_GST') {
+    return settings.ownerNonGstPrefix || `OWN/${settings.financialYear}/`;
+  }
+  return settings.nonGstInvoicePrefix || `NG/${settings.financialYear}/`;
+}
+
+export function getNextInvoiceNumberPreview(
+  state: BusinessDatabaseState,
+  series: InvoiceSeriesType
+): string {
+  const fy = state.settings.financialYear || '2026-27';
+  const fyCounters = state.settings.seriesCounters?.[fy];
+  let seq: number;
+  if (fyCounters && typeof fyCounters[series] === 'number') {
+    seq = fyCounters[series];
+  } else if (series === 'GST') {
+    seq = state.settings.nextGstInvoiceNumber || 1;
+  } else if (series === 'OWNER_NON_GST') {
+    seq = state.settings.nextOwnerNonGstInvoiceNumber || 1;
+  } else {
+    seq = state.settings.nextNonGstInvoiceNumber || 1;
+  }
+  const prefix = getInvoicePrefixForSeries(state.settings, series);
+  const sep = prefix.endsWith('/') || prefix.endsWith('-') ? '' : '-';
+  return `${prefix}${sep}${String(seq).padStart(3, '0')}`;
+}
+
+function isInvoiceNumberUsed(state: BusinessDatabaseState, normalizedNum: string): boolean {
+  if (state.indexes.invoiceNumbers?.[normalizedNum]) return true;
+  return Object.values(state.sales).some(
+    (s) => s.status !== 'Draft' && normalizeIdentifier(s.invoiceNumber) === normalizedNum
+  );
+}
+
+function allocateSeriesInvoiceNumber(
+  ws: BusinessDatabaseState,
+  series: InvoiceSeriesType,
+  customInvoiceNumber?: string
+): { invoiceNumber: string; overridden: boolean } {
+  ensureInventoryCollections(ws);
+  const fy = ws.settings.financialYear || '2026-27';
+  if (!ws.settings.seriesCounters) ws.settings.seriesCounters = {};
+  if (!ws.settings.seriesCounters[fy]) {
+    ws.settings.seriesCounters[fy] = {
+      GST: ws.settings.nextGstInvoiceNumber || 1,
+      NON_GST: ws.settings.nextNonGstInvoiceNumber || 1,
+      OWNER_NON_GST: ws.settings.nextOwnerNonGstInvoiceNumber || 1,
+    };
+  }
+
+  const trimmedCustom = customInvoiceNumber?.trim();
+  if (trimmedCustom) {
+    const norm = normalizeIdentifier(trimmedCustom);
+    if (isInvoiceNumberUsed(ws, norm)) {
+      throw new Error(
+        `Duplicate invoice number rejected: "${trimmedCustom}" is already used in this dealership.`
+      );
+    }
+    const autoPreview = getNextInvoiceNumberPreview(ws, series);
+    const overridden = normalizeIdentifier(autoPreview) !== norm;
+    // Also advance counter if the user kept the auto-generated number
+    if (!overridden) {
+      ws.settings.seriesCounters[fy][series] = (ws.settings.seriesCounters[fy][series] || 1) + 1;
+      if (series === 'GST') ws.settings.nextGstInvoiceNumber = ws.settings.seriesCounters[fy][series];
+      else if (series === 'OWNER_NON_GST') {
+        ws.settings.nextOwnerNonGstInvoiceNumber = ws.settings.seriesCounters[fy][series];
+      } else {
+        ws.settings.nextNonGstInvoiceNumber = ws.settings.seriesCounters[fy][series];
+      }
+    }
+    return { invoiceNumber: trimmedCustom, overridden };
+  }
+
+  // Server-side atomic counter increment skipping any manually taken numbers
+  let seq = ws.settings.seriesCounters[fy][series] || 1;
+  const prefix = getInvoicePrefixForSeries(ws.settings, series);
+  const sep = prefix.endsWith('/') || prefix.endsWith('-') ? '' : '-';
+  let candidate = `${prefix}${sep}${String(seq).padStart(3, '0')}`;
+  while (isInvoiceNumberUsed(ws, normalizeIdentifier(candidate))) {
+    seq++;
+    candidate = `${prefix}${sep}${String(seq).padStart(3, '0')}`;
+  }
+  ws.settings.seriesCounters[fy][series] = seq + 1;
+  if (series === 'GST') ws.settings.nextGstInvoiceNumber = seq + 1;
+  else if (series === 'OWNER_NON_GST') ws.settings.nextOwnerNonGstInvoiceNumber = seq + 1;
+  else ws.settings.nextNonGstInvoiceNumber = seq + 1;
+
+  return { invoiceNumber: candidate, overridden: false };
+}
+
 export interface CreateSaleInput {
   operationId: string;
   branchId: string;
   customerId: string;
   invoiceType: 'GST' | 'NON_GST';
+  invoiceSeries?: InvoiceSeriesType;
+  transactionType?: SaleTransactionType;
+  customInvoiceNumber?: string;
   invoiceDate: string;
   paymentMethod: PaymentMethod;
   paidCashAmount: number;
   paidBankAmount: number;
+  dealerCommission?: number;
   status: 'Draft' | 'Finalized';
+  additionalParticulars?: string[];
+  sparesCombinedAmount?: number;
+  sparesGstInclusive?: boolean;
+  sparesGstRate?: number;
+  sparesParticulars?: SparesParticularItem[];
   notes?: string;
+  customerUpdates?: {
+    aadhaarNumber?: string;
+    panNumber?: string;
+    address?: string;
+    mobile?: string;
+    gstin?: string;
+  };
   items: Array<{
     itemType: 'vehicle' | 'spare_part';
     itemId: string;
+    lotId?: string;
+    dealerAssignmentId?: string;
     quantity: number;
     unitPrice?: number;
+    gstInclusive?: boolean;
     discount?: number;
+    chassisNumber?: string;
+    motorNumber?: string;
+    controllerNumber?: string;
+    batterySerialNumber?: string;
+    chargerSerialNumber?: string;
   }>;
 }
 
 /**
- * Trusted server-side sale invoice finalization (recalculates prices, GST, COGS, stock, ledgers, and journals).
+ * Trusted server-side sale invoice finalization supporting:
+ * - Regular Sales & Dealer / Sales on Approval
+ * - GST (CGST+SGST / IGST), Non-GST & Owner Non-GST series
+ * - Mandatory Vehicle Chassis, Motor, Controller validation on sale
+ * - Lot-level GST rate (5% or 18%) + GST Inclusive/Exclusive toggle
+ * - EV Spares & Accessories combined or itemized
  */
 export function processSaleInvoice(
   state: BusinessDatabaseState,
@@ -244,9 +459,28 @@ export function processSaleInvoice(
     input.operationId,
     (ws) => {
       const customer = ws.parties[input.customerId];
-      if (!customer) throw new Error('Selected customer does not exist.');
-      if (!input.items || input.items.length === 0) {
-        throw new Error('Invoice must contain at least one item.');
+      if (!customer) throw new Error('Selected customer/dealer does not exist.');
+
+      if (input.customerUpdates) {
+        updatePartyKycOrDetails(ws, actor, customer.id, input.customerUpdates);
+      }
+
+      const transactionType: SaleTransactionType = input.transactionType || 'REGULAR';
+      if (transactionType === 'DEALER_APPROVAL' && customer.category !== 'Dealer' && customer.category !== 'Both') {
+        throw new Error('Dealer Sale requires selecting a party with category Dealer.');
+      }
+
+      const invoiceSeries: InvoiceSeriesType =
+        input.invoiceType === 'GST'
+          ? 'GST'
+          : input.invoiceSeries === 'OWNER_NON_GST'
+          ? 'OWNER_NON_GST'
+          : 'NON_GST';
+
+      const sparesCombinedAmt = round2(Math.max(0, Number(input.sparesCombinedAmount || 0)));
+      const sparesList = (input.sparesParticulars || []).filter((p) => p.particular.trim() && p.amount > 0);
+      if ((!input.items || input.items.length === 0) && sparesCombinedAmt <= 0 && sparesList.length === 0) {
+        throw new Error('Invoice must contain at least one item or EV spares/accessories amount.');
       }
 
       const isInterState =
@@ -265,12 +499,15 @@ export function processSaleInvoice(
       let totalCostOfGoods = 0;
       let evTaxable = 0;
       let spareTaxable = 0;
-      let evCogs = 0;
-      let spareCogs = 0;
+      let evCogsRegular = 0;
+      let evCogsDealer = 0;
+      let spareCogsRegular = 0;
+      let spareCogsDealer = 0;
 
-      // Track duplicate vehicle selection inside the same invoice
       const seenVehicleIds = new Set<string>();
-      const spareQtyRequested: Record<string, number> = {};
+      const spareLotQtyRequested: Record<string, number> = {};
+      const spareTotalQtyRequested: Record<string, number> = {};
+      const dealerQtyRequested: Record<string, number> = {};
 
       for (const reqItem of input.items) {
         const qty = Number(reqItem.quantity);
@@ -287,125 +524,326 @@ export function processSaleInvoice(
 
           const vehicle = ws.vehicles[reqItem.itemId];
           if (!vehicle) throw new Error('Selected EV vehicle not found.');
-          if (input.status === 'Finalized' && vehicle.status !== 'Available') {
-            throw new Error(
-              `EV ${vehicle.brand} ${vehicle.model} (${vehicle.chassisNumber}) is not available (Current status: ${vehicle.status}).`
-            );
+
+          // Requirement #13 & #17: Prevent regular invoice from selling With Dealer stock
+          if (transactionType === 'REGULAR') {
+            if (vehicle.status === 'With Dealer') {
+              throw new Error(
+                `EV ${vehicle.brand} ${vehicle.model} is currently With Dealer (${vehicle.assignedDealerName || 'Dealer'}). It cannot be sold through a regular customer invoice.`
+              );
+            }
+            if (input.status === 'Finalized' && vehicle.status !== 'Available') {
+              throw new Error(
+                `EV ${vehicle.brand} ${vehicle.model} (${vehicle.chassisNumber || vehicle.id}) is not available (Current status: ${vehicle.status}).`
+              );
+            }
+          } else {
+            // DEALER_APPROVAL
+            if (input.status === 'Finalized') {
+              if (vehicle.status !== 'With Dealer' || vehicle.assignedDealerId !== customer.id) {
+                throw new Error(
+                  `EV ${vehicle.brand} ${vehicle.model} is not currently assigned to dealer ${customer.name}.`
+                );
+              }
+            }
           }
+
+          // Requirement #1: Mandatory Chassis, Motor, Controller on sale
+          const finalChassis = normalizeIdentifier(
+            reqItem.chassisNumber !== undefined ? reqItem.chassisNumber : vehicle.chassisNumber || ''
+          );
+          const finalMotor = normalizeIdentifier(
+            reqItem.motorNumber !== undefined ? reqItem.motorNumber : vehicle.motorNumber || ''
+          );
+          const finalController = normalizeIdentifier(
+            reqItem.controllerNumber !== undefined
+              ? reqItem.controllerNumber
+              : vehicle.controllerNumber || ''
+          );
+          const finalBattery = normalizeIdentifier(
+            reqItem.batterySerialNumber !== undefined
+              ? reqItem.batterySerialNumber
+              : vehicle.batterySerialNumber || ''
+          );
+          const finalCharger = normalizeIdentifier(
+            reqItem.chargerSerialNumber !== undefined
+              ? reqItem.chargerSerialNumber
+              : vehicle.chargerSerialNumber || ''
+          );
+
+          if (input.status === 'Finalized') {
+            if (!finalChassis || !finalMotor || !finalController) {
+              throw new Error(
+                `Chassis Number, Motor Number, and Controller Number are mandatory before finalizing sale of ${vehicle.brand} ${vehicle.model}.`
+              );
+            }
+          }
+
+          // Check uniqueness if updated/provided on sale
+          if (finalChassis && ws.indexes.chassisToVehicleId[finalChassis] && ws.indexes.chassisToVehicleId[finalChassis] !== vehicle.id) {
+            throw new Error(`Duplicate chassis number rejected: ${finalChassis} belongs to another EV.`);
+          }
+          if (finalMotor && ws.indexes.motorToVehicleId[finalMotor] && ws.indexes.motorToVehicleId[finalMotor] !== vehicle.id) {
+            throw new Error(`Duplicate motor number rejected: ${finalMotor} belongs to another EV.`);
+          }
+
+          // Update missing vehicle numbers if filled during sale
+          if (finalChassis && finalChassis !== vehicle.chassisNumber) {
+            if (vehicle.chassisNumber) delete ws.indexes.chassisToVehicleId[vehicle.chassisNumber];
+            vehicle.chassisNumber = finalChassis;
+            ws.indexes.chassisToVehicleId[finalChassis] = vehicle.id;
+          }
+          if (finalMotor && finalMotor !== vehicle.motorNumber) {
+            if (vehicle.motorNumber) delete ws.indexes.motorToVehicleId[vehicle.motorNumber];
+            vehicle.motorNumber = finalMotor;
+            ws.indexes.motorToVehicleId[finalMotor] = vehicle.id;
+          }
+          if (finalController) vehicle.controllerNumber = finalController;
+          if (finalBattery) vehicle.batterySerialNumber = finalBattery;
+          if (finalCharger) vehicle.chargerSerialNumber = finalCharger;
 
           const unitPrice = round2(reqItem.unitPrice ?? vehicle.sellingPrice);
           if (unitPrice <= 0) throw new Error('Selling price must be positive.');
           const discount = round2(Math.max(0, reqItem.discount ?? 0));
-          if (discount > unitPrice) throw new Error('Discount cannot exceed item price.');
-
-          const taxable = round2(unitPrice - discount);
-          const rate = input.invoiceType === 'GST' ? vehicle.gstRate : 0;
-          const gstAmt = round2((taxable * rate) / 100);
-          const cgst = isInterState ? 0 : round2(gstAmt / 2);
-          const sgst = isInterState ? 0 : round2(gstAmt - cgst);
-          const igst = isInterState ? gstAmt : 0;
-          const lineTotal = round2(taxable + gstAmt);
+          const gstCalc = calculateGstLine({
+            unitAmount: unitPrice,
+            quantity: 1,
+            discount,
+            gstRate: vehicle.gstRate,
+            gstInclusive: Boolean(reqItem.gstInclusive),
+            isTaxable: input.invoiceType === 'GST',
+            isInterState,
+          });
 
           subtotal = round2(subtotal + unitPrice);
-          discountTotal = round2(discountTotal + discount);
-          taxableTotal = round2(taxableTotal + taxable);
-          cgstTotal = round2(cgstTotal + cgst);
-          sgstTotal = round2(sgstTotal + sgst);
-          igstTotal = round2(igstTotal + igst);
-          gstTotal = round2(gstTotal + gstAmt);
+          discountTotal = round2(discountTotal + gstCalc.discount);
+          taxableTotal = round2(taxableTotal + gstCalc.taxableAmount);
+          cgstTotal = round2(cgstTotal + gstCalc.cgstAmount);
+          sgstTotal = round2(sgstTotal + gstCalc.sgstAmount);
+          igstTotal = round2(igstTotal + gstCalc.igstAmount);
+          gstTotal = round2(gstTotal + gstCalc.gstAmount);
           totalCostOfGoods = round2(totalCostOfGoods + vehicle.totalCost);
-          evTaxable = round2(evTaxable + taxable);
-          evCogs = round2(evCogs + vehicle.totalCost);
+          evTaxable = round2(evTaxable + gstCalc.taxableAmount);
+          if (transactionType === 'DEALER_APPROVAL') {
+            evCogsDealer = round2(evCogsDealer + vehicle.totalCost);
+          } else {
+            evCogsRegular = round2(evCogsRegular + vehicle.totalCost);
+          }
 
           computedLines.push({
             id: generateId('sli'),
             itemType: 'vehicle',
+            productCategory: 'Electric Vehicles',
             itemId: vehicle.id,
+            dealerAssignmentId: reqItem.dealerAssignmentId,
             name: `${vehicle.brand} ${vehicle.model} ${vehicle.variant} (${vehicle.colour})`,
-            skuOrChassis: vehicle.chassisNumber || vehicle.model || vehicle.id,
-            motorNumber: vehicle.motorNumber || undefined,
-            batterySerialNumber: vehicle.batterySerialNumber,
+            skuOrChassis: finalChassis || vehicle.model || vehicle.id,
+            motorNumber: finalMotor || undefined,
+            controllerNumber: finalController || undefined,
+            batterySerialNumber: finalBattery || undefined,
+            chargerSerialNumber: finalCharger || undefined,
             hsnCode: vehicle.hsnCode,
             quantity: 1,
             unitPrice,
+            gstInclusive: Boolean(reqItem.gstInclusive),
             unitCost: vehicle.totalCost,
-            discount,
-            gstRate: rate,
-            taxableAmount: taxable,
-            cgstAmount: cgst,
-            sgstAmount: sgst,
-            igstAmount: igst,
-            gstAmount: gstAmt,
-            lineTotal,
+            discount: gstCalc.discount,
+            gstRate: gstCalc.gstRate,
+            taxableAmount: gstCalc.taxableAmount,
+            cgstAmount: gstCalc.cgstAmount,
+            sgstAmount: gstCalc.sgstAmount,
+            igstAmount: gstCalc.igstAmount,
+            gstAmount: gstCalc.gstAmount,
+            lineTotal: gstCalc.finalAmount,
           });
         } else {
           const part = ws.spareParts[reqItem.itemId];
-          if (!part) throw new Error('Selected spare part not found.');
-          spareQtyRequested[part.id] = (spareQtyRequested[part.id] || 0) + qty;
-          if (
-            input.status === 'Finalized' &&
-            !ws.settings.allowNegativeStock &&
-            part.availableQty < spareQtyRequested[part.id]
-          ) {
-            throw new Error(
-              `Insufficient stock for ${part.name} (${part.sku}). Available: ${part.availableQty}, Requested: ${spareQtyRequested[part.id]}.`
-            );
+          if (!part) throw new Error('Selected product not found.');
+
+          let lot = reqItem.lotId ? ws.stockLots[reqItem.lotId] : undefined;
+          if (!lot && transactionType === 'REGULAR') {
+            const availableLots = getLotsForItem(ws, part.id).filter((l) => l.availableQty > 0);
+            lot = availableLots[0];
           }
 
-          const unitPrice = round2(reqItem.unitPrice ?? part.sellingPrice);
+          if (transactionType === 'REGULAR') {
+            if (lot) {
+              spareLotQtyRequested[lot.id] = (spareLotQtyRequested[lot.id] || 0) + qty;
+              if (
+                input.status === 'Finalized' &&
+                !ws.settings.allowNegativeStock &&
+                lot.availableQty < spareLotQtyRequested[lot.id]
+              ) {
+                throw new Error(
+                  `Insufficient stock in selected lot for ${part.name}. Available: ${lot.availableQty}, Requested: ${spareLotQtyRequested[lot.id]}.`
+                );
+              }
+            } else {
+              spareTotalQtyRequested[part.id] = (spareTotalQtyRequested[part.id] || 0) + qty;
+              if (
+                input.status === 'Finalized' &&
+                !ws.settings.allowNegativeStock &&
+                part.availableQty < spareTotalQtyRequested[part.id]
+              ) {
+                throw new Error(
+                  `Insufficient stock for ${part.name} (${part.sku}). Available: ${part.availableQty}, Requested: ${spareTotalQtyRequested[part.id]}.`
+                );
+              }
+            }
+          } else {
+            // DEALER_APPROVAL assignment validation
+            const assignment = reqItem.dealerAssignmentId
+              ? ws.dealerAssignments[reqItem.dealerAssignmentId]
+              : Object.values(ws.dealerAssignments).find(
+                  (a) =>
+                    a.dealerId === customer.id &&
+                    a.itemId === part.id &&
+                    a.remainingQuantity >= qty &&
+                    a.status !== 'Returned' &&
+                    a.status !== 'Sold'
+                );
+            if (input.status === 'Finalized') {
+              if (!assignment) {
+                throw new Error(`No active dealer stock assignment found for ${part.name} under ${customer.name}.`);
+              }
+              dealerQtyRequested[assignment.id] = (dealerQtyRequested[assignment.id] || 0) + qty;
+              if (assignment.remainingQuantity < dealerQtyRequested[assignment.id]) {
+                throw new Error(`Dealer ${customer.name} only holds ${assignment.remainingQuantity} unit(s) of ${part.name}.`);
+              }
+            }
+          }
+
+          // Requirement #4: Automatically fetch applicable GST rate from the selected stock lot
+          const applicableGstRate = lot ? lot.gstRate : part.gstRate;
+          const unitCost = lot ? lot.purchasePrice : part.purchasePrice;
+          const unitPrice = round2(reqItem.unitPrice ?? (lot ? lot.sellingPrice : part.sellingPrice));
           if (unitPrice <= 0) throw new Error('Selling price must be positive.');
-          const lineGross = round2(unitPrice * qty);
           const discount = round2(Math.max(0, reqItem.discount ?? 0));
-          if (discount > lineGross) throw new Error('Discount cannot exceed line subtotal.');
 
-          const taxable = round2(lineGross - discount);
-          const rate = input.invoiceType === 'GST' ? part.gstRate : 0;
-          const gstAmt = round2((taxable * rate) / 100);
-          const cgst = isInterState ? 0 : round2(gstAmt / 2);
-          const sgst = isInterState ? 0 : round2(gstAmt - cgst);
-          const igst = isInterState ? gstAmt : 0;
-          const lineTotal = round2(taxable + gstAmt);
-          const lineCogs = round2(part.purchasePrice * qty);
+          const gstCalc = calculateGstLine({
+            unitAmount: unitPrice,
+            quantity: qty,
+            discount,
+            gstRate: applicableGstRate,
+            gstInclusive: Boolean(reqItem.gstInclusive),
+            isTaxable: input.invoiceType === 'GST',
+            isInterState,
+          });
+          const lineCogs = round2(unitCost * qty);
 
-          subtotal = round2(subtotal + lineGross);
-          discountTotal = round2(discountTotal + discount);
-          taxableTotal = round2(taxableTotal + taxable);
-          cgstTotal = round2(cgstTotal + cgst);
-          sgstTotal = round2(sgstTotal + sgst);
-          igstTotal = round2(igstTotal + igst);
-          gstTotal = round2(gstTotal + gstAmt);
+          subtotal = round2(subtotal + round2(unitPrice * qty));
+          discountTotal = round2(discountTotal + gstCalc.discount);
+          taxableTotal = round2(taxableTotal + gstCalc.taxableAmount);
+          cgstTotal = round2(cgstTotal + gstCalc.cgstAmount);
+          sgstTotal = round2(sgstTotal + gstCalc.sgstAmount);
+          igstTotal = round2(igstTotal + gstCalc.igstAmount);
+          gstTotal = round2(gstTotal + gstCalc.gstAmount);
           totalCostOfGoods = round2(totalCostOfGoods + lineCogs);
-          spareTaxable = round2(spareTaxable + taxable);
-          spareCogs = round2(spareCogs + lineCogs);
+          spareTaxable = round2(spareTaxable + gstCalc.taxableAmount);
+          if (transactionType === 'DEALER_APPROVAL') {
+            spareCogsDealer = round2(spareCogsDealer + lineCogs);
+          } else {
+            spareCogsRegular = round2(spareCogsRegular + lineCogs);
+          }
 
           computedLines.push({
             id: generateId('sli'),
             itemType: 'spare_part',
+            productCategory: part.productCategory || 'Spare Parts',
             itemId: part.id,
+            lotId: lot?.id,
+            dealerAssignmentId: reqItem.dealerAssignmentId,
             name: part.name,
             skuOrChassis: part.sku,
-            hsnCode: part.hsnCode,
+            serialNumber: lot?.serialNumber || part.serialNumber,
+            hsnCode: lot?.hsnCode || part.hsnCode,
             quantity: qty,
             unitPrice,
-            unitCost: part.purchasePrice,
-            discount,
-            gstRate: rate,
-            taxableAmount: taxable,
-            cgstAmount: cgst,
-            sgstAmount: sgst,
-            igstAmount: igst,
-            gstAmount: gstAmt,
-            lineTotal,
+            gstInclusive: Boolean(reqItem.gstInclusive),
+            unitCost,
+            discount: gstCalc.discount,
+            gstRate: gstCalc.gstRate,
+            taxableAmount: gstCalc.taxableAmount,
+            cgstAmount: gstCalc.cgstAmount,
+            sgstAmount: gstCalc.sgstAmount,
+            igstAmount: gstCalc.igstAmount,
+            gstAmount: gstCalc.gstAmount,
+            lineTotal: gstCalc.finalAmount,
+          } as SaleLineItem);
+        }
+      }
+
+      // Requirement #5: Simple EV Spares / Accessories (Combined OR Itemized Particulars)
+      const effectiveSparesTotal =
+        sparesList.length > 0
+          ? round2(sparesList.reduce((s, p) => s + Number(p.amount || 0), 0))
+          : sparesCombinedAmt;
+
+      if (effectiveSparesTotal > 0) {
+        if (sparesList.length > 0) {
+          for (const sp of sparesList) {
+            const spRate = sp.gstRate ?? (ws.settings.defaultSpareGstRate || 18);
+            const gstCalc = calculateGstLine({
+              unitAmount: Number(sp.amount),
+              quantity: 1,
+              discount: 0,
+              gstRate: spRate,
+              gstInclusive: Boolean(input.sparesGstInclusive),
+              isTaxable: input.invoiceType === 'GST',
+              isInterState,
+            });
+            subtotal = round2(subtotal + Number(sp.amount));
+            taxableTotal = round2(taxableTotal + gstCalc.taxableAmount);
+            cgstTotal = round2(cgstTotal + gstCalc.cgstAmount);
+            sgstTotal = round2(sgstTotal + gstCalc.sgstAmount);
+            igstTotal = round2(igstTotal + gstCalc.igstAmount);
+            gstTotal = round2(gstTotal + gstCalc.gstAmount);
+            spareTaxable = round2(spareTaxable + gstCalc.taxableAmount);
+
+            if (sp.isStockManaged && sp.linkedStockItemId) {
+              const part = ws.spareParts[sp.linkedStockItemId];
+              if (part) {
+                const qty = Math.max(1, Number(sp.quantity || 1));
+                const unitCost = part.purchasePrice;
+                const lineCogs = round2(unitCost * qty);
+                totalCostOfGoods = round2(totalCostOfGoods + lineCogs);
+                spareCogsRegular = round2(spareCogsRegular + lineCogs);
+              }
+            }
+          }
+        } else {
+          const spRate = input.sparesGstRate ?? (ws.settings.defaultSpareGstRate || 18);
+          const gstCalc = calculateGstLine({
+            unitAmount: effectiveSparesTotal,
+            quantity: 1,
+            discount: 0,
+            gstRate: spRate,
+            gstInclusive: Boolean(input.sparesGstInclusive),
+            isTaxable: input.invoiceType === 'GST',
+            isInterState,
           });
+          subtotal = round2(subtotal + effectiveSparesTotal);
+          taxableTotal = round2(taxableTotal + gstCalc.taxableAmount);
+          cgstTotal = round2(cgstTotal + gstCalc.cgstAmount);
+          sgstTotal = round2(sgstTotal + gstCalc.sgstAmount);
+          igstTotal = round2(igstTotal + gstCalc.igstAmount);
+          gstTotal = round2(gstTotal + gstCalc.gstAmount);
+          spareTaxable = round2(spareTaxable + gstCalc.taxableAmount);
         }
       }
 
       const grandTotal = round2(taxableTotal + gstTotal);
+      const dealerCommission =
+        transactionType === 'DEALER_APPROVAL'
+          ? round2(Math.max(0, Number(input.dealerCommission || 0)))
+          : 0;
+      const netCollectible = round2(Math.max(0, grandTotal - dealerCommission));
+
       let paidCash = round2(Math.max(0, input.paidCashAmount || 0));
       let paidBank = round2(Math.max(0, input.paidBankAmount || 0));
 
       if (input.paymentMethod === 'Cash') {
-        paidCash = grandTotal;
+        paidCash = netCollectible;
         paidBank = 0;
       } else if (
         input.paymentMethod === 'Bank' ||
@@ -413,32 +851,35 @@ export function processSaleInvoice(
         input.paymentMethod === 'Card'
       ) {
         paidCash = 0;
-        paidBank = grandTotal;
+        paidBank = netCollectible;
       } else if (input.paymentMethod === 'Credit') {
         paidCash = 0;
         paidBank = 0;
       }
 
       const paidTotal = round2(paidCash + paidBank);
-      if (paidTotal - grandTotal > 0.01) {
-        throw new Error('Paid amount cannot exceed invoice grand total.');
+      if (paidTotal - netCollectible > 0.01) {
+        throw new Error('Paid amount cannot exceed net invoice payable.');
       }
-      const balanceDue = round2(grandTotal - paidTotal);
-      const grossProfit = round2(taxableTotal - totalCostOfGoods);
+      const balanceDue = round2(netCollectible - paidTotal);
+      const grossProfit = round2(taxableTotal - totalCostOfGoods - dealerCommission);
 
       const now = Date.now();
       const id = generateId('inv');
       let invoiceNumber: string;
+      let invoiceNumberOverridden = false;
+
       if (input.status === 'Draft') {
-        invoiceNumber = `DRAFT-${now.toString().slice(-5)}`;
-      } else if (input.invoiceType === 'GST') {
-        const seq = ws.settings.nextGstInvoiceNumber;
-        ws.settings.nextGstInvoiceNumber = seq + 1;
-        invoiceNumber = `${ws.settings.gstInvoicePrefix}-${String(seq).padStart(4, '0')}`;
+        invoiceNumber = input.customInvoiceNumber?.trim() || `DRAFT-${now.toString().slice(-5)}`;
       } else {
-        const seq = ws.settings.nextNonGstInvoiceNumber;
-        ws.settings.nextNonGstInvoiceNumber = seq + 1;
-        invoiceNumber = `${ws.settings.nonGstInvoicePrefix}-${String(seq).padStart(4, '0')}`;
+        const allocated = allocateSeriesInvoiceNumber(
+          ws,
+          invoiceSeries,
+          input.customInvoiceNumber
+        );
+        invoiceNumber = allocated.invoiceNumber;
+        invoiceNumberOverridden = allocated.overridden;
+        ws.indexes.invoiceNumbers![normalizeIdentifier(invoiceNumber)] = id;
       }
 
       const invoice: SaleInvoiceRecord = {
@@ -447,14 +888,24 @@ export function processSaleInvoice(
         branchId: input.branchId,
         invoiceNumber,
         invoiceType: input.invoiceType,
+        invoiceSeries,
+        transactionType,
+        invoiceNumberOverridden: invoiceNumberOverridden || undefined,
         invoiceDate: input.invoiceDate || todayISO(),
         customerId: customer.id,
         customerName: customer.name,
         customerMobile: customer.mobile,
         customerAddress: customer.address,
         customerGstin: customer.gstin,
+        dealerCommission: dealerCommission > 0 ? dealerCommission : undefined,
         isInterState,
         items: computedLines,
+        sparesCombinedAmount: effectiveSparesTotal > 0 ? effectiveSparesTotal : undefined,
+        sparesParticulars: sparesList.length > 0 ? sparesList : undefined,
+        additionalParticulars:
+          input.additionalParticulars && input.additionalParticulars.some((l) => l.trim())
+            ? input.additionalParticulars.filter((l) => l.trim())
+            : undefined,
         subtotal,
         discountTotal,
         taxableTotal,
@@ -470,6 +921,7 @@ export function processSaleInvoice(
         paidBankAmount: paidBank,
         paidTotal,
         balanceDue,
+        creditedAmount: 0,
         status: input.status,
         operationId: input.operationId,
         notes: input.notes?.trim() || undefined,
@@ -481,9 +933,18 @@ export function processSaleInvoice(
 
       ws.sales[id] = invoice;
 
-      // Draft invoices must NOT affect inventory, party ledgers, or accounting!
       if (input.status === 'Finalized') {
-        // 1. Deduct stock & record stock movements
+        if (invoiceNumberOverridden) {
+          appendAuditLog(ws, actor, {
+            action: 'INVOICE_NUMBER_OVERRIDDEN',
+            entityType: 'sale',
+            entityId: id,
+            summary: `Custom invoice number "${invoiceNumber}" used for series ${invoiceSeries}`,
+            branchId: input.branchId,
+          });
+        }
+
+        // 1. Deduct stock & record movements
         for (const line of computedLines) {
           if (line.itemType === 'vehicle') {
             const v = ws.vehicles[line.itemId];
@@ -492,6 +953,22 @@ export function processSaleInvoice(
             v.soldDate = invoice.invoiceDate;
             v.updatedAt = now;
             v.updatedBy = actor.uid;
+
+            if (transactionType === 'DEALER_APPROVAL') {
+              const assignment = Object.values(ws.dealerAssignments).find(
+                (a) =>
+                  a.dealerId === customer.id &&
+                  a.itemType === 'vehicle' &&
+                  a.itemId === v.id &&
+                  a.status === 'With Dealer'
+              );
+              if (assignment) {
+                assignment.soldQuantity = 1;
+                assignment.remainingQuantity = 0;
+                assignment.status = 'Sold';
+                assignment.updatedAt = now;
+              }
+            }
 
             const mvId = generateId('smv');
             ws.stockMovements[mvId] = {
@@ -502,7 +979,7 @@ export function processSaleInvoice(
               itemId: v.id,
               itemName: line.name,
               skuOrChassis: v.chassisNumber || v.model || v.id,
-              movementType: 'SALE',
+              movementType: transactionType === 'DEALER_APPROVAL' ? 'DEALER_SALE' : 'SALE',
               quantityChange: -1,
               unitCost: v.totalCost,
               totalValue: v.totalCost,
@@ -511,7 +988,10 @@ export function processSaleInvoice(
               referenceId: id,
               referenceNumber: invoiceNumber,
               date: invoice.invoiceDate,
-              notes: `Sold to ${customer.name}`,
+              notes:
+                transactionType === 'DEALER_APPROVAL'
+                  ? `Dealer Sale via ${customer.name}`
+                  : `Sold to ${customer.name}`,
               createdAt: now,
               updatedAt: now,
               createdBy: actor.uid,
@@ -520,7 +1000,33 @@ export function processSaleInvoice(
             };
           } else {
             const p = ws.spareParts[line.itemId];
-            p.availableQty = round2(p.availableQty - line.quantity);
+            if (transactionType === 'DEALER_APPROVAL') {
+              p.withDealerQty = round2(Math.max(0, (p.withDealerQty || 0) - line.quantity));
+              const assignment = line.dealerAssignmentId
+                ? ws.dealerAssignments[line.dealerAssignmentId]
+                : Object.values(ws.dealerAssignments).find(
+                    (a) =>
+                      a.dealerId === customer.id &&
+                      a.itemId === p.id &&
+                      a.remainingQuantity >= line.quantity &&
+                      a.status !== 'Returned' &&
+                      a.status !== 'Sold'
+                  );
+              if (assignment) {
+                assignment.soldQuantity = round2(assignment.soldQuantity + line.quantity);
+                assignment.remainingQuantity = round2(assignment.remainingQuantity - line.quantity);
+                assignment.status = assignment.remainingQuantity <= 0 ? 'Sold' : 'Partially Sold';
+                assignment.updatedAt = now;
+                if (assignment.lotId && ws.stockLots[assignment.lotId]) {
+                  const lot = ws.stockLots[assignment.lotId];
+                  lot.withDealerQty = round2(Math.max(0, lot.withDealerQty - line.quantity));
+                  lot.status = lot.availableQty <= 0 && lot.withDealerQty <= 0 ? 'exhausted' : 'active';
+                }
+              }
+            } else {
+              deductStockFromLots(ws, p.id, line.quantity, line.lotId);
+              p.availableQty = round2(p.availableQty - line.quantity);
+            }
             p.updatedAt = now;
             p.updatedBy = actor.uid;
 
@@ -531,9 +1037,10 @@ export function processSaleInvoice(
               branchId: input.branchId,
               itemType: 'spare_part',
               itemId: p.id,
+              lotId: line.lotId,
               itemName: p.name,
               skuOrChassis: p.sku,
-              movementType: 'SALE',
+              movementType: transactionType === 'DEALER_APPROVAL' ? 'DEALER_SALE' : 'SALE',
               quantityChange: -line.quantity,
               unitCost: line.unitCost,
               totalValue: round2(line.unitCost * line.quantity),
@@ -550,7 +1057,7 @@ export function processSaleInvoice(
               status: 'active',
             };
 
-            if (p.availableQty <= p.minStock) {
+            if (p.availableQty <= p.minStock && transactionType === 'REGULAR') {
               pushNotification(ws, input.branchId, {
                 title: 'Low Stock Warning',
                 message: `${p.name} (${p.sku}) reached ${p.availableQty} ${p.unit} after invoice ${invoiceNumber}.`,
@@ -560,17 +1067,73 @@ export function processSaleInvoice(
           }
         }
 
-        // 2. Customer ledger entries
+        // Deduct itemized stock-managed accessories only when explicitly linked
+        for (const sp of sparesList) {
+          if (sp.isStockManaged && sp.linkedStockItemId) {
+            const p = ws.spareParts[sp.linkedStockItemId];
+            if (p) {
+              const spQty = Math.max(1, Number(sp.quantity || 1));
+              if (!ws.settings.allowNegativeStock && p.availableQty < spQty) {
+                throw new Error(`Insufficient stock for accessory ${p.name}.`);
+              }
+              deductStockFromLots(ws, p.id, spQty, sp.linkedLotId);
+              p.availableQty = round2(p.availableQty - spQty);
+              p.updatedAt = now;
+
+              const mvId = generateId('smv');
+              ws.stockMovements[mvId] = {
+                id: mvId,
+                businessId: ws.profile.id,
+                branchId: input.branchId,
+                itemType: 'spare_part',
+                itemId: p.id,
+                lotId: sp.linkedLotId,
+                itemName: p.name,
+                skuOrChassis: p.sku,
+                movementType: 'SALE',
+                quantityChange: -spQty,
+                unitCost: p.purchasePrice,
+                totalValue: round2(p.purchasePrice * spQty),
+                balanceAfter: p.availableQty,
+                referenceType: 'sale',
+                referenceId: id,
+                referenceNumber: invoiceNumber,
+                date: invoice.invoiceDate,
+                notes: `Stock accessory sold on ${invoiceNumber}`,
+                createdAt: now,
+                updatedAt: now,
+                createdBy: actor.uid,
+                updatedBy: actor.uid,
+                status: 'active',
+              };
+            }
+          }
+        }
+
+        // 2. Customer / Dealer Ledger Entries
         addPartyLedgerEntry(ws, actor.uid, {
           branchId: input.branchId,
           partyId: customer.id,
           date: invoice.invoiceDate,
-          entryType: 'SALE',
+          entryType: transactionType === 'DEALER_APPROVAL' ? 'DEALER_SALE' : 'SALE',
           referenceId: id,
           referenceNumber: invoiceNumber,
-          description: `Invoice ${invoiceNumber} (${input.invoiceType})`,
+          description: `Invoice ${invoiceNumber} (${input.invoiceType}${transactionType === 'DEALER_APPROVAL' ? ' · Dealer' : ''})`,
           amountDelta: grandTotal,
         });
+
+        if (dealerCommission > 0) {
+          addPartyLedgerEntry(ws, actor.uid, {
+            branchId: input.branchId,
+            partyId: customer.id,
+            date: invoice.invoiceDate,
+            entryType: 'DEALER_COMMISSION',
+            referenceId: id,
+            referenceNumber: invoiceNumber,
+            description: `Dealer Commission / Margin on ${invoiceNumber}`,
+            amountDelta: -dealerCommission,
+          });
+        }
 
         if (paidTotal > 0) {
           addPartyLedgerEntry(ws, actor.uid, {
@@ -585,21 +1148,30 @@ export function processSaleInvoice(
           });
         }
 
-        // 3. Balanced Double-Entry Accounting Journal (Revenue + Cash/Bank/Receivable + GST + COGS)
+        // 3. Balanced Double-Entry Accounting Journal
         const lines = [];
         if (paidCash > 0) lines.push(buildJournalLine('1001', paidCash, 0));
         if (paidBank > 0) lines.push(buildJournalLine('1002', paidBank, 0));
         if (balanceDue > 0) lines.push(buildJournalLine('1200', balanceDue, 0));
+        if (dealerCommission > 0) lines.push(buildJournalLine('5800', dealerCommission, 0));
         if (evTaxable > 0) lines.push(buildJournalLine('4001', 0, evTaxable));
         if (spareTaxable > 0) lines.push(buildJournalLine('4002', 0, spareTaxable));
         if (gstTotal > 0) lines.push(buildJournalLine('2100', 0, gstTotal));
-        if (evCogs > 0) {
-          lines.push(buildJournalLine('5001', evCogs, 0));
-          lines.push(buildJournalLine('1100', 0, evCogs));
+        if (evCogsRegular > 0) {
+          lines.push(buildJournalLine('5001', evCogsRegular, 0));
+          lines.push(buildJournalLine('1100', 0, evCogsRegular));
         }
-        if (spareCogs > 0) {
-          lines.push(buildJournalLine('5002', spareCogs, 0));
-          lines.push(buildJournalLine('1110', 0, spareCogs));
+        if (evCogsDealer > 0) {
+          lines.push(buildJournalLine('5001', evCogsDealer, 0));
+          lines.push(buildJournalLine('1120', 0, evCogsDealer));
+        }
+        if (spareCogsRegular > 0) {
+          lines.push(buildJournalLine('5002', spareCogsRegular, 0));
+          lines.push(buildJournalLine('1110', 0, spareCogsRegular));
+        }
+        if (spareCogsDealer > 0) {
+          lines.push(buildJournalLine('5002', spareCogsDealer, 0));
+          lines.push(buildJournalLine('1120', 0, spareCogsDealer));
         }
 
         const je = createBalancedJournalEntry({
@@ -615,7 +1187,6 @@ export function processSaleInvoice(
         });
         ws.journalEntries[je.id] = je;
 
-        // Record receipt transactions in payments for cash/bank register
         if (paidCash > 0) {
           const pmtId = generateId('pmt');
           ws.payments[pmtId] = {
@@ -624,12 +1195,13 @@ export function processSaleInvoice(
             branchId: input.branchId,
             referenceNumber: `REC-${invoiceNumber}`,
             date: invoice.invoiceDate,
-            category: 'Customer Payment',
+            category: transactionType === 'DEALER_APPROVAL' ? 'Dealer Payment' : 'Customer Payment',
             direction: 'IN',
             mode: 'Cash',
             amount: paidCash,
             partyId: customer.id,
             partyName: customer.name,
+            linkedInvoiceId: id,
             description: `Payment for Invoice ${invoiceNumber} (Cash)`,
             operationId: `op_rec_${invoice.id}_cash`,
             status: 'active',
@@ -647,12 +1219,13 @@ export function processSaleInvoice(
             branchId: input.branchId,
             referenceNumber: `REC-${invoiceNumber}`,
             date: invoice.invoiceDate,
-            category: 'Customer Payment',
+            category: transactionType === 'DEALER_APPROVAL' ? 'Dealer Payment' : 'Customer Payment',
             direction: 'IN',
-            mode: input.paymentMethod === 'UPI' ? 'UPI' : 'Bank',
+            mode: input.paymentMethod === 'UPI' ? 'UPI' : input.paymentMethod === 'Card' ? 'Card' : 'Bank',
             amount: paidBank,
             partyId: customer.id,
             partyName: customer.name,
+            linkedInvoiceId: id,
             description: `Payment for Invoice ${invoiceNumber} (${input.paymentMethod})`,
             operationId: `op_rec_${invoice.id}_bank`,
             status: 'active',
@@ -667,7 +1240,7 @@ export function processSaleInvoice(
           action: 'INVOICE_FINALIZED',
           entityType: 'sale',
           entityId: id,
-          summary: `Finalized ${invoiceNumber} for ${customer.name} (Total: ₹${grandTotal})`,
+          summary: `Finalized ${invoiceNumber} for ${customer.name} (${transactionType}, Total: ₹${grandTotal})`,
           branchId: input.branchId,
         });
       }
@@ -709,7 +1282,6 @@ export function reverseSaleInvoice(
     inv.updatedAt = now;
     inv.updatedBy = actor.uid;
 
-    // 1. Restore Stock
     for (const line of inv.items) {
       if (line.itemType === 'vehicle') {
         const v = ws.vehicles[line.itemId];
@@ -752,6 +1324,12 @@ export function reverseSaleInvoice(
           p.updatedAt = now;
           p.updatedBy = actor.uid;
         }
+        if (line.lotId && ws.stockLots[line.lotId]) {
+          const lot = ws.stockLots[line.lotId];
+          lot.availableQty = round2(lot.availableQty + line.quantity);
+          lot.status = 'active';
+          lot.updatedAt = now;
+        }
         const mvId = generateId('smv');
         ws.stockMovements[mvId] = {
           id: mvId,
@@ -759,6 +1337,7 @@ export function reverseSaleInvoice(
           branchId: inv.branchId,
           itemType: 'spare_part',
           itemId: line.itemId,
+          lotId: line.lotId,
           itemName: line.name,
           skuOrChassis: line.skuOrChassis,
           movementType: input.mode === 'CANCEL' ? 'SALE_CANCEL' : 'SALE_RETURN',
@@ -780,7 +1359,6 @@ export function reverseSaleInvoice(
       }
     }
 
-    // 2. Reverse Customer Ledger (net impact of original sale was +balanceDue)
     addPartyLedgerEntry(ws, actor.uid, {
       branchId: inv.branchId,
       partyId: inv.customerId,
@@ -788,11 +1366,10 @@ export function reverseSaleInvoice(
       entryType: input.mode === 'CANCEL' ? 'SALE_CANCEL' : 'SALE_RETURN',
       referenceId: inv.id,
       referenceNumber: inv.invoiceNumber,
-      description: `${input.mode === 'CANCEL' ? 'Cancelled' : 'Credit Note / Return'} ${inv.invoiceNumber}: ${input.reason}`,
+      description: `${input.mode === 'CANCEL' ? 'Cancelled' : 'Sales Return'} ${inv.invoiceNumber}: ${input.reason}`,
       amountDelta: -inv.balanceDue,
     });
 
-    // 3. Exact Reversal Journal Entry
     const originalJe = Object.values(ws.journalEntries).find(
       (j) => j.sourceType === 'SALE' && j.sourceId === inv.id
     );
@@ -808,7 +1385,6 @@ export function reverseSaleInvoice(
       ws.journalEntries[revJe.id] = revJe;
     }
 
-    // Void associated payment transactions from payments register
     for (const [pmtId, pmt] of Object.entries(ws.payments)) {
       if (pmt.referenceNumber === `REC-${inv.invoiceNumber}`) {
         delete ws.payments[pmtId];
@@ -829,12 +1405,739 @@ export function reverseSaleInvoice(
   return result;
 }
 
+/**
+ * Customer Credit Note System (Requirement #6):
+ * - Supports Partial, Full, Sales Return, Price Adjustment, Discount Adjustment
+ * - Automatically updates Customer Ledger, Outstanding Receivable, GST Adjustments & Journal
+ * - Does NOT restore inventory unless includesPhysicalReturn === true
+ */
+export function createCreditNote(
+  state: BusinessDatabaseState,
+  actor: Pick<UserAccount, 'uid' | 'name' | 'role'>,
+  input: {
+    operationId: string;
+    branchId: string;
+    customerId: string;
+    originalInvoiceId?: string;
+    date: string;
+    type: CreditNoteType;
+    reason: string;
+    amount: number; // total credit note value including GST if GST invoice
+    gstRate?: number; // optional GST rate; derived from invoice if linked
+    includesPhysicalReturn?: boolean;
+    returnedVehicleIds?: string[];
+    returnedSpareItems?: Array<{ sparePartId: string; lotId?: string; quantity: number }>;
+    refundMode?: 'None' | 'Cash' | 'Bank' | 'UPI' | 'Card';
+    refundAmount?: number;
+  }
+): { creditNote: CreditNoteRecord; deduplicated: boolean } {
+  const { result, deduplicated } = runAtomicOperation<CreditNoteRecord>(
+    state,
+    input.operationId,
+    (ws) => {
+      const customer = ws.parties[input.customerId];
+      if (!customer) throw new Error('Customer not found.');
+      if (!input.reason || input.reason.trim().length < 2) {
+        throw new Error('Reason is required for creating a credit note.');
+      }
+      const totalAmount = round2(Number(input.amount));
+      if (!Number.isFinite(totalAmount) || totalAmount <= 0) {
+        throw new Error('Credit note amount must be greater than zero.');
+      }
+
+      const invoice = input.originalInvoiceId ? ws.sales[input.originalInvoiceId] : undefined;
+      if (input.originalInvoiceId && !invoice) {
+        throw new Error('Referenced original invoice not found.');
+      }
+      if (invoice && invoice.customerId !== customer.id) {
+        throw new Error('Original invoice belongs to a different customer.');
+      }
+      if (invoice) {
+        const remainingCred = round2(invoice.grandTotal - (invoice.creditedAmount || 0));
+        if (totalAmount - remainingCred > 0.01) {
+          throw new Error(
+            `Credit note amount (₹${totalAmount}) exceeds remaining invoice value (₹${remainingCred}).`
+          );
+        }
+      }
+
+      const isGst = invoice ? invoice.invoiceType === 'GST' : Number(input.gstRate || 0) > 0;
+      const isInterState = invoice ? invoice.isInterState : false;
+      const effectiveGstRate =
+        input.gstRate !== undefined
+          ? Number(input.gstRate)
+          : invoice && invoice.taxableTotal > 0 && invoice.gstTotal > 0
+          ? round2((invoice.gstTotal / invoice.taxableTotal) * 100)
+          : 0;
+
+      const gstCalc = calculateGstLine({
+        unitAmount: totalAmount,
+        quantity: 1,
+        gstRate: isGst ? effectiveGstRate : 0,
+        gstInclusive: true,
+        isTaxable: isGst && effectiveGstRate > 0,
+        isInterState,
+      });
+
+      const refundMode = input.refundMode || 'None';
+      const refundAmount =
+        refundMode === 'None' ? 0 : round2(Math.min(totalAmount, Math.max(0, Number(input.refundAmount ?? totalAmount))));
+
+      const seq = ws.settings.nextCreditNoteNumber || 1;
+      ws.settings.nextCreditNoteNumber = seq + 1;
+      const prefix = ws.settings.creditNotePrefix || `CN/${ws.settings.financialYear}/`;
+      const sep = prefix.endsWith('/') || prefix.endsWith('-') ? '' : '-';
+      const creditNoteNumber = `${prefix}${sep}${String(seq).padStart(3, '0')}`;
+
+      const now = Date.now();
+      const date = input.date || todayISO();
+      const id = generateId('cn');
+
+      const creditNote: CreditNoteRecord = {
+        id,
+        businessId: ws.profile.id,
+        branchId: input.branchId,
+        creditNoteNumber,
+        date,
+        customerId: customer.id,
+        customerName: customer.name,
+        originalInvoiceId: invoice?.id,
+        originalInvoiceNumber: invoice?.invoiceNumber,
+        type: input.type,
+        reason: input.reason.trim(),
+        taxableAmount: gstCalc.taxableAmount,
+        cgstAmount: gstCalc.cgstAmount,
+        sgstAmount: gstCalc.sgstAmount,
+        igstAmount: gstCalc.igstAmount,
+        gstAmount: gstCalc.gstAmount,
+        totalAmount,
+        includesPhysicalReturn: Boolean(input.includesPhysicalReturn),
+        returnedVehicleIds: input.returnedVehicleIds,
+        returnedSpareItems: input.returnedSpareItems,
+        refundAmount,
+        refundMode,
+        refundStatus: refundAmount > 0 ? 'Refunded' : 'Not Applicable',
+        refundDate: refundAmount > 0 ? date : undefined,
+        operationId: input.operationId,
+        createdAt: now,
+        updatedAt: now,
+        createdBy: actor.uid,
+        updatedBy: actor.uid,
+        status: 'active',
+      };
+
+      ws.creditNotes[id] = creditNote;
+
+      if (invoice) {
+        invoice.creditedAmount = round2((invoice.creditedAmount || 0) + totalAmount);
+        invoice.balanceDue = round2(Math.max(0, invoice.balanceDue - totalAmount + refundAmount));
+        invoice.updatedAt = now;
+        invoice.updatedBy = actor.uid;
+      }
+
+      // 1. Update Customer Ledger: Credit note reduces customer's receivable
+      addPartyLedgerEntry(ws, actor.uid, {
+        branchId: input.branchId,
+        partyId: customer.id,
+        date,
+        entryType: 'CREDIT_NOTE',
+        referenceId: id,
+        referenceNumber: creditNoteNumber,
+        description: `Credit Note ${creditNoteNumber} (${input.type})${invoice ? ` vs ${invoice.invoiceNumber}` : ''}: ${creditNote.reason}`,
+        amountDelta: -totalAmount,
+      });
+
+      if (refundAmount > 0) {
+        addPartyLedgerEntry(ws, actor.uid, {
+          branchId: input.branchId,
+          partyId: customer.id,
+          date,
+          entryType: 'PAYMENT_OUT',
+          referenceId: id,
+          referenceNumber: creditNoteNumber,
+          description: `Refund for Credit Note ${creditNoteNumber} (${refundMode})`,
+          amountDelta: refundAmount,
+        });
+
+        const pmtId = generateId('pmt');
+        ws.payments[pmtId] = {
+          id: pmtId,
+          businessId: ws.profile.id,
+          branchId: input.branchId,
+          referenceNumber: `REF-${creditNoteNumber}`,
+          date,
+          category: 'Other Payment',
+          direction: 'OUT',
+          mode: refundMode === 'None' ? 'Cash' : refundMode,
+          amount: refundAmount,
+          partyId: customer.id,
+          partyName: customer.name,
+          linkedInvoiceId: invoice?.id,
+          linkedCreditNoteId: id,
+          reason: creditNote.reason,
+          description: `Credit Note Refund ${creditNoteNumber}`,
+          operationId: `${input.operationId}_refund`,
+          status: 'posted',
+          createdAt: now,
+          updatedAt: now,
+          createdBy: actor.uid,
+          updatedBy: actor.uid,
+        };
+      }
+
+      // 2. Restore inventory ONLY if includesPhysicalReturn === true
+      let evRestoredCost = 0;
+      let spareRestoredCost = 0;
+
+      if (creditNote.includesPhysicalReturn) {
+        for (const vehId of input.returnedVehicleIds || []) {
+          const v = ws.vehicles[vehId];
+          if (v && v.status === 'Sold') {
+            v.status = 'Returned';
+            v.updatedAt = now;
+            v.updatedBy = actor.uid;
+            evRestoredCost = round2(evRestoredCost + v.totalCost);
+
+            const mvId = generateId('smv');
+            ws.stockMovements[mvId] = {
+              id: mvId,
+              businessId: ws.profile.id,
+              branchId: input.branchId,
+              itemType: 'vehicle',
+              itemId: v.id,
+              itemName: `${v.brand} ${v.model} (${v.variant})`,
+              skuOrChassis: v.chassisNumber || v.id,
+              movementType: 'CREDIT_NOTE_RETURN',
+              quantityChange: 1,
+              unitCost: v.totalCost,
+              totalValue: v.totalCost,
+              balanceAfter: 1,
+              referenceType: 'credit_note',
+              referenceId: id,
+              referenceNumber: creditNoteNumber,
+              date,
+              notes: `Physical vehicle return on ${creditNoteNumber}`,
+              createdAt: now,
+              updatedAt: now,
+              createdBy: actor.uid,
+              updatedBy: actor.uid,
+              status: 'active',
+            };
+          }
+        }
+
+        for (const ret of input.returnedSpareItems || []) {
+          const p = ws.spareParts[ret.sparePartId];
+          const qty = Number(ret.quantity || 0);
+          if (p && qty > 0) {
+            p.availableQty = round2(p.availableQty + qty);
+            p.updatedAt = now;
+            if (ret.lotId && ws.stockLots[ret.lotId]) {
+              ws.stockLots[ret.lotId].availableQty = round2(ws.stockLots[ret.lotId].availableQty + qty);
+              ws.stockLots[ret.lotId].status = 'active';
+            }
+            const cost = round2(p.purchasePrice * qty);
+            spareRestoredCost = round2(spareRestoredCost + cost);
+
+            const mvId = generateId('smv');
+            ws.stockMovements[mvId] = {
+              id: mvId,
+              businessId: ws.profile.id,
+              branchId: input.branchId,
+              itemType: 'spare_part',
+              itemId: p.id,
+              lotId: ret.lotId,
+              itemName: p.name,
+              skuOrChassis: p.sku,
+              movementType: 'CREDIT_NOTE_RETURN',
+              quantityChange: qty,
+              unitCost: p.purchasePrice,
+              totalValue: cost,
+              balanceAfter: p.availableQty,
+              referenceType: 'credit_note',
+              referenceId: id,
+              referenceNumber: creditNoteNumber,
+              date,
+              notes: `Physical stock return on ${creditNoteNumber}`,
+              createdAt: now,
+              updatedAt: now,
+              createdBy: actor.uid,
+              updatedBy: actor.uid,
+              status: 'active',
+            };
+          }
+        }
+      }
+
+      // 3. Balanced Double-Entry Journal for Credit Note (+ optional refund & inventory restore)
+      const receivableReduction = round2(totalAmount - refundAmount);
+      const jeLines = [buildJournalLine('4020', gstCalc.taxableAmount, 0)];
+      if (gstCalc.gstAmount > 0) {
+        jeLines.push(buildJournalLine('2100', gstCalc.gstAmount, 0));
+      }
+      if (receivableReduction > 0) {
+        jeLines.push(buildJournalLine('1200', 0, receivableReduction));
+      }
+      if (refundAmount > 0) {
+        jeLines.push(buildJournalLine(refundMode === 'Cash' ? '1001' : '1002', 0, refundAmount));
+      }
+      if (evRestoredCost > 0) {
+        jeLines.push(buildJournalLine('1100', evRestoredCost, 0));
+        jeLines.push(buildJournalLine('5001', 0, evRestoredCost));
+      }
+      if (spareRestoredCost > 0) {
+        jeLines.push(buildJournalLine('1110', spareRestoredCost, 0));
+        jeLines.push(buildJournalLine('5002', 0, spareRestoredCost));
+      }
+
+      const je = createBalancedJournalEntry({
+        businessId: ws.profile.id,
+        branchId: input.branchId,
+        date,
+        sourceType: 'CREDIT_NOTE',
+        sourceId: id,
+        narration: `Credit Note ${creditNoteNumber} - ${customer.name}: ${creditNote.reason}`,
+        lines: jeLines,
+        actorUid: actor.uid,
+        operationId: input.operationId,
+      });
+      ws.journalEntries[je.id] = je;
+
+      appendAuditLog(ws, actor, {
+        action: 'CREDIT_NOTE_CREATED',
+        entityType: 'credit_note',
+        entityId: id,
+        summary: `Issued ${creditNoteNumber} for ₹${totalAmount} (${input.type})${invoice ? ` against ${invoice.invoiceNumber}` : ''}`,
+        branchId: input.branchId,
+      });
+
+      return { result: creditNote, resultId: id };
+    }
+  );
+
+  return { creditNote: result, deduplicated };
+}
+
+/**
+ * Dealer Stock Transfer / Sales on Approval (Requirement #13):
+ * Dispatches EV bike or spare part/battery/charger to a Dealer without recording a sale.
+ * Locks stock against dealer's account & transfers asset cost from 1100/1110 to 1120 (Inventory With Dealers).
+ */
+export function dispatchStockToDealer(
+  state: BusinessDatabaseState,
+  actor: Pick<UserAccount, 'uid' | 'name' | 'role'>,
+  input: {
+    operationId: string;
+    branchId: string;
+    dealerId: string;
+    itemType: 'vehicle' | 'spare_part';
+    itemId: string;
+    lotId?: string;
+    quantity: number;
+    dispatchDate: string;
+    agreedPrice: number;
+    commissionAmount?: number;
+    advanceReceived?: number;
+    advanceMode?: 'Cash' | 'Bank' | 'UPI' | 'Card';
+    terms?: string;
+  }
+): { assignment: DealerStockAssignmentRecord; deduplicated: boolean } {
+  const { result, deduplicated } = runAtomicOperation<DealerStockAssignmentRecord>(
+    state,
+    input.operationId,
+    (ws) => {
+      const dealer = ws.parties[input.dealerId];
+      if (!dealer || (dealer.category !== 'Dealer' && dealer.category !== 'Both')) {
+        throw new Error('Please select a valid Dealer party.');
+      }
+
+      const now = Date.now();
+      const date = input.dispatchDate || todayISO();
+      const advance = round2(Math.max(0, Number(input.advanceReceived || 0)));
+      const advanceMode = input.advanceMode || 'Cash';
+      const commission = round2(Math.max(0, Number(input.commissionAmount || 0)));
+      const agreedPrice = round2(Math.max(0, Number(input.agreedPrice || 0)));
+
+      let itemName = '';
+      let skuOrChassis = '';
+      let motorNumber: string | undefined;
+      let controllerNumber: string | undefined;
+      let batterySerialNumber: string | undefined;
+      let chargerSerialNumber: string | undefined;
+      let productCategory: StockCategory = 'Electric Vehicles';
+      let originalUnitCost = 0;
+      let qty = 1;
+      let lotId = input.lotId;
+
+      if (input.itemType === 'vehicle') {
+        const v = ws.vehicles[input.itemId];
+        if (!v) throw new Error('Selected EV vehicle not found.');
+        if (v.status !== 'Available') {
+          throw new Error(`Vehicle ${v.brand} ${v.model} must be Available (current: ${v.status}).`);
+        }
+
+        v.status = 'With Dealer';
+        v.assignedDealerId = dealer.id;
+        v.assignedDealerName = dealer.name;
+        v.dealerDispatchedDate = date;
+        v.dealerAgreedPrice = agreedPrice || v.sellingPrice;
+        v.updatedAt = now;
+        v.updatedBy = actor.uid;
+
+        itemName = `${v.brand} ${v.model} ${v.variant} (${v.colour})`;
+        skuOrChassis = v.chassisNumber || v.id;
+        motorNumber = v.motorNumber;
+        controllerNumber = v.controllerNumber;
+        batterySerialNumber = v.batterySerialNumber;
+        chargerSerialNumber = v.chargerSerialNumber;
+        originalUnitCost = v.totalCost;
+        qty = 1;
+      } else {
+        const p = ws.spareParts[input.itemId];
+        if (!p) throw new Error('Selected stock item not found.');
+        qty = Number(input.quantity);
+        if (!Number.isFinite(qty) || qty <= 0) {
+          throw new Error('Dispatch quantity must be greater than zero.');
+        }
+
+        if (!lotId) {
+          const lots = getLotsForItem(ws, p.id).filter((l) => l.availableQty >= qty);
+          lotId = lots[0]?.id;
+        }
+        const allocs = deductStockFromLots(ws, p.id, qty, lotId);
+        if (lotId && ws.stockLots[lotId]) {
+          ws.stockLots[lotId].withDealerQty = round2((ws.stockLots[lotId].withDealerQty || 0) + qty);
+          ws.stockLots[lotId].status = 'active';
+        }
+        p.availableQty = round2(p.availableQty - qty);
+        p.withDealerQty = round2((p.withDealerQty || 0) + qty);
+        p.updatedAt = now;
+        p.updatedBy = actor.uid;
+
+        itemName = p.name;
+        skuOrChassis = p.sku;
+        productCategory = p.productCategory || 'Spare Parts';
+        originalUnitCost =
+          allocs.length > 0
+            ? round2(allocs.reduce((s, a) => s + a.quantity * a.unitCost, 0) / qty)
+            : p.purchasePrice;
+        if (!lotId && allocs[0]) lotId = allocs[0].lotId;
+      }
+
+      const id = generateId('dlr');
+      const assignmentNumber = `DL-${now.toString().slice(-6)}`;
+      const assignment: DealerStockAssignmentRecord = {
+        id,
+        businessId: ws.profile.id,
+        branchId: input.branchId,
+        assignmentNumber,
+        dealerId: dealer.id,
+        dealerName: dealer.name,
+        dispatchDate: date,
+        itemType: input.itemType,
+        itemId: input.itemId,
+        lotId,
+        itemName,
+        skuOrChassis,
+        motorNumber,
+        controllerNumber,
+        batterySerialNumber,
+        chargerSerialNumber,
+        productCategory,
+        quantity: qty,
+        soldQuantity: 0,
+        returnedQuantity: 0,
+        remainingQuantity: qty,
+        originalUnitCost,
+        agreedPrice,
+        commissionAmount: commission,
+        advanceReceived: advance,
+        advanceMode: advance > 0 ? advanceMode : undefined,
+        terms: input.terms?.trim() || undefined,
+        status: 'With Dealer',
+        operationId: input.operationId,
+        createdAt: now,
+        updatedAt: now,
+        createdBy: actor.uid,
+        updatedBy: actor.uid,
+      };
+      ws.dealerAssignments[id] = assignment;
+
+      // Record stock movement
+      const mvId = generateId('smv');
+      ws.stockMovements[mvId] = {
+        id: mvId,
+        businessId: ws.profile.id,
+        branchId: input.branchId,
+        itemType: input.itemType,
+        itemId: input.itemId,
+        lotId,
+        itemName,
+        skuOrChassis,
+        movementType: 'DEALER_DISPATCH',
+        quantityChange: -qty,
+        unitCost: originalUnitCost,
+        totalValue: round2(originalUnitCost * qty),
+        balanceAfter:
+          input.itemType === 'vehicle' ? 0 : ws.spareParts[input.itemId].availableQty,
+        referenceType: 'dealer',
+        referenceId: id,
+        referenceNumber: assignmentNumber,
+        date,
+        notes: `Dispatched to Dealer ${dealer.name}${input.terms ? ` · ${input.terms}` : ''}`,
+        createdAt: now,
+        updatedAt: now,
+        createdBy: actor.uid,
+        updatedBy: actor.uid,
+        status: 'active',
+      };
+
+      // Dealer Ledger entry (Dispatch is not a sale, so 0 balance delta; advance reduces balance)
+      addPartyLedgerEntry(ws, actor.uid, {
+        branchId: input.branchId,
+        partyId: dealer.id,
+        date,
+        entryType: 'DEALER_DISPATCH',
+        referenceId: id,
+        referenceNumber: assignmentNumber,
+        description: `Stock Dispatched: ${itemName} (${skuOrChassis}) x ${qty} @ Agreed ₹${agreedPrice}`,
+        amountDelta: 0,
+      });
+
+      const totalStockCost = round2(originalUnitCost * qty);
+      const jeLines = [];
+      if (totalStockCost > 0) {
+        jeLines.push(buildJournalLine('1120', totalStockCost, 0));
+        jeLines.push(buildJournalLine(input.itemType === 'vehicle' ? '1100' : '1110', 0, totalStockCost));
+      }
+
+      if (advance > 0) {
+        addPartyLedgerEntry(ws, actor.uid, {
+          branchId: input.branchId,
+          partyId: dealer.id,
+          date,
+          entryType: 'ADVANCE_RECEIVED',
+          referenceId: id,
+          referenceNumber: assignmentNumber,
+          description: `Dealer Advance Received (${advanceMode}) on ${assignmentNumber}`,
+          amountDelta: -advance,
+        });
+
+        jeLines.push(buildJournalLine(advanceMode === 'Cash' ? '1001' : '1002', advance, 0));
+        jeLines.push(buildJournalLine('2020', 0, advance));
+
+        const pmtId = generateId('pmt');
+        ws.payments[pmtId] = {
+          id: pmtId,
+          businessId: ws.profile.id,
+          branchId: input.branchId,
+          referenceNumber: `ADV-${assignmentNumber}`,
+          date,
+          category: 'Advance Received',
+          direction: 'IN',
+          mode: advanceMode,
+          amount: advance,
+          partyId: dealer.id,
+          partyName: dealer.name,
+          description: `Dealer Stock Advance (${assignmentNumber})`,
+          operationId: `${input.operationId}_adv`,
+          status: 'posted',
+          createdAt: now,
+          updatedAt: now,
+          createdBy: actor.uid,
+          updatedBy: actor.uid,
+        };
+      }
+
+      if (jeLines.length >= 2) {
+        const je = createBalancedJournalEntry({
+          businessId: ws.profile.id,
+          branchId: input.branchId,
+          date,
+          sourceType: 'DEALER_DISPATCH',
+          sourceId: id,
+          narration: `Dealer Dispatch ${assignmentNumber} to ${dealer.name}: ${itemName}`,
+          lines: jeLines,
+          actorUid: actor.uid,
+          operationId: input.operationId,
+        });
+        ws.journalEntries[je.id] = je;
+      }
+
+      appendAuditLog(ws, actor, {
+        action: 'DEALER_STOCK_DISPATCHED',
+        entityType: 'dealer_assignment',
+        entityId: id,
+        summary: `Dispatched ${itemName} (${qty}) to dealer ${dealer.name}`,
+        branchId: input.branchId,
+      });
+
+      return { result: assignment, resultId: id };
+    }
+  );
+
+  return { assignment: result, deduplicated };
+}
+
+/**
+ * Restores unsold dealer stock back to normal available inventory maintaining original cost.
+ */
+export function returnDealerStock(
+  state: BusinessDatabaseState,
+  actor: Pick<UserAccount, 'uid' | 'name' | 'role'>,
+  input: {
+    operationId: string;
+    assignmentId: string;
+    returnQuantity?: number;
+    returnDate?: string;
+    reason?: string;
+  }
+): DealerStockAssignmentRecord {
+  const { result } = runAtomicOperation<DealerStockAssignmentRecord>(
+    state,
+    input.operationId,
+    (ws) => {
+      const assignment = ws.dealerAssignments[input.assignmentId];
+      if (!assignment) throw new Error('Dealer stock assignment not found.');
+      if (assignment.remainingQuantity <= 0 || assignment.status === 'Sold' || assignment.status === 'Returned') {
+        throw new Error(`No remaining stock to return for ${assignment.assignmentNumber}.`);
+      }
+
+      const qty =
+        assignment.itemType === 'vehicle'
+          ? 1
+          : Math.min(assignment.remainingQuantity, Number(input.returnQuantity ?? assignment.remainingQuantity));
+      if (qty <= 0) throw new Error('Return quantity must be positive.');
+
+      const now = Date.now();
+      const date = input.returnDate || todayISO();
+
+      if (assignment.itemType === 'vehicle') {
+        const v = ws.vehicles[assignment.itemId];
+        if (!v) throw new Error('Vehicle record not found.');
+        v.status = 'Available';
+        v.assignedDealerId = undefined;
+        v.assignedDealerName = undefined;
+        v.dealerDispatchedDate = undefined;
+        v.dealerAgreedPrice = undefined;
+        v.updatedAt = now;
+        v.updatedBy = actor.uid;
+      } else {
+        const p = ws.spareParts[assignment.itemId];
+        if (p) {
+          p.availableQty = round2(p.availableQty + qty);
+          p.withDealerQty = round2(Math.max(0, (p.withDealerQty || 0) - qty));
+          p.updatedAt = now;
+          p.updatedBy = actor.uid;
+        }
+        if (assignment.lotId && ws.stockLots[assignment.lotId]) {
+          const lot = ws.stockLots[assignment.lotId];
+          lot.availableQty = round2(lot.availableQty + qty);
+          lot.withDealerQty = round2(Math.max(0, (lot.withDealerQty || 0) - qty));
+          lot.status = 'active';
+          lot.updatedAt = now;
+        }
+      }
+
+      assignment.returnedQuantity = round2(assignment.returnedQuantity + qty);
+      assignment.remainingQuantity = round2(assignment.remainingQuantity - qty);
+      assignment.status =
+        assignment.remainingQuantity <= 0
+          ? assignment.soldQuantity > 0
+            ? 'Partially Sold'
+            : 'Returned'
+          : assignment.soldQuantity > 0
+          ? 'Partially Sold'
+          : 'With Dealer';
+      assignment.updatedAt = now;
+      assignment.updatedBy = actor.uid;
+
+      const mvId = generateId('smv');
+      ws.stockMovements[mvId] = {
+        id: mvId,
+        businessId: ws.profile.id,
+        branchId: assignment.branchId,
+        itemType: assignment.itemType,
+        itemId: assignment.itemId,
+        lotId: assignment.lotId,
+        itemName: assignment.itemName,
+        skuOrChassis: assignment.skuOrChassis,
+        movementType: 'DEALER_RETURN',
+        quantityChange: qty,
+        unitCost: assignment.originalUnitCost,
+        totalValue: round2(assignment.originalUnitCost * qty),
+        balanceAfter:
+          assignment.itemType === 'vehicle'
+            ? 1
+            : ws.spareParts[assignment.itemId]?.availableQty || qty,
+        referenceType: 'dealer',
+        referenceId: assignment.id,
+        referenceNumber: assignment.assignmentNumber,
+        date,
+        notes: input.reason?.trim() || `Returned from dealer ${assignment.dealerName}`,
+        createdAt: now,
+        updatedAt: now,
+        createdBy: actor.uid,
+        updatedBy: actor.uid,
+        status: 'active',
+      };
+
+      addPartyLedgerEntry(ws, actor.uid, {
+        branchId: assignment.branchId,
+        partyId: assignment.dealerId,
+        date,
+        entryType: 'DEALER_RETURN',
+        referenceId: assignment.id,
+        referenceNumber: assignment.assignmentNumber,
+        description: `Returned Unsold Stock: ${assignment.itemName} x ${qty}${input.reason ? ` (${input.reason})` : ''}`,
+        amountDelta: 0,
+      });
+
+      const returnCost = round2(assignment.originalUnitCost * qty);
+      if (returnCost > 0) {
+        const je = createBalancedJournalEntry({
+          businessId: ws.profile.id,
+          branchId: assignment.branchId,
+          date,
+          sourceType: 'DEALER_RETURN',
+          sourceId: assignment.id,
+          narration: `Dealer Stock Return ${assignment.assignmentNumber} from ${assignment.dealerName}`,
+          lines: [
+            buildJournalLine(assignment.itemType === 'vehicle' ? '1100' : '1110', returnCost, 0),
+            buildJournalLine('1120', 0, returnCost),
+          ],
+          actorUid: actor.uid,
+          operationId: input.operationId,
+        });
+        ws.journalEntries[je.id] = je;
+      }
+
+      appendAuditLog(ws, actor, {
+        action: 'DEALER_STOCK_RETURNED',
+        entityType: 'dealer_assignment',
+        entityId: assignment.id,
+        summary: `Dealer ${assignment.dealerName} returned ${assignment.itemName} (${qty}) to Available stock`,
+        branchId: assignment.branchId,
+      });
+
+      return { result: assignment, resultId: assignment.id };
+    }
+  );
+  return result;
+}
+
 export interface CreatePurchaseInput {
   operationId: string;
   branchId: string;
+  purchaseCategory?: StockCategory;
   supplierId: string;
   purchaseDate: string;
   invoiceRef?: string;
+  attachment?: PurchaseAttachmentRecord;
+  sparesCombinedAmount?: number;
+  sparesGstInclusive?: boolean;
+  sparesGstRate?: number;
+  sparesParticulars?: SparesParticularItem[];
   transportCharges: number;
   otherCharges: number;
   paymentMethod: PaymentMethod;
@@ -844,13 +2147,32 @@ export interface CreatePurchaseInput {
   notes?: string;
   items: Array<{
     itemType: 'vehicle' | 'spare_part';
+    productCategory?: StockCategory;
     sparePartId?: string;
     name?: string;
+    sku?: string;
+    brand?: string;
+    model?: string;
+    serialNumber?: string;
     quantity: number;
     unitCost: number;
+    gstInclusive?: boolean;
     discount?: number;
     gstRate?: number;
     hsnCode?: string;
+    newProductSpec?: {
+      productCategory: Exclude<StockCategory, 'Electric Vehicles'>;
+      name: string;
+      sku: string;
+      brand: string;
+      model?: string;
+      serialNumber?: string;
+      description?: string;
+      category: string;
+      unit: 'Piece' | 'Set' | 'Box' | 'Pair' | 'Litre' | 'Meter';
+      sellingPrice: number;
+      minStock?: number;
+    };
     vehicleDetails?: PurchaseLineItem['vehicleDetails'];
   }>;
 }
@@ -866,8 +2188,12 @@ export function processPurchase(
     (ws) => {
       const supplier = ws.parties[input.supplierId];
       if (!supplier) throw new Error('Selected supplier not found.');
-      if (!input.items || input.items.length === 0) {
-        throw new Error('Purchase must contain at least one item.');
+
+      const sparesCombinedAmt = round2(Math.max(0, Number(input.sparesCombinedAmount || 0)));
+      const sparesList = (input.sparesParticulars || []).filter((p) => p.particular.trim() && p.amount > 0);
+
+      if ((!input.items || input.items.length === 0) && sparesCombinedAmt <= 0 && sparesList.length === 0) {
+        throw new Error('Purchase must contain at least one item or EV spares/accessories amount.');
       }
 
       const lines: PurchaseLineItem[] = [];
@@ -876,6 +2202,7 @@ export function processPurchase(
       let gstTotal = 0;
       let evInventoryAdd = 0;
       let spareInventoryAdd = 0;
+      let nonStockSparesAdd = 0;
 
       for (const req of input.items) {
         const qty = Number(req.quantity);
@@ -884,55 +2211,141 @@ export function processPurchase(
           throw new Error('Quantity and purchase cost must be positive.');
         }
 
-        const gross = round2(qty * unitCost);
-        const discount = round2(Math.max(0, req.discount ?? 0));
-        const taxable = round2(gross - discount);
         const gstRate = Number(req.gstRate ?? (req.itemType === 'vehicle' ? 5 : 18));
-        const gstAmt = round2((taxable * gstRate) / 100);
-        const lineTotal = round2(taxable + gstAmt);
+        const gstCalc = calculateGstLine({
+          unitAmount: unitCost,
+          quantity: qty,
+          discount: Math.max(0, req.discount ?? 0),
+          gstRate,
+          gstInclusive: Boolean(req.gstInclusive),
+          isTaxable: true,
+        });
 
-        subtotal = round2(subtotal + gross);
-        discountTotal = round2(discountTotal + discount);
-        gstTotal = round2(gstTotal + gstAmt);
+        subtotal = round2(subtotal + gstCalc.taxableAmount + gstCalc.discount);
+        discountTotal = round2(discountTotal + gstCalc.discount);
+        gstTotal = round2(gstTotal + gstCalc.gstAmount);
 
         if (req.itemType === 'vehicle') {
           if (qty !== 1 || !req.vehicleDetails) {
-            throw new Error('EV vehicle purchase line requires qty = 1 and complete chassis/motor details.');
+            throw new Error('EV vehicle purchase line requires qty = 1 and vehicle details.');
           }
-          evInventoryAdd = round2(evInventoryAdd + taxable);
+          evInventoryAdd = round2(evInventoryAdd + gstCalc.taxableAmount);
           lines.push({
             id: generateId('pli'),
             itemType: 'vehicle',
+            productCategory: 'Electric Vehicles',
             name: `${req.vehicleDetails.brand} ${req.vehicleDetails.model} ${req.vehicleDetails.variant}`,
             hsnCode: req.hsnCode || '87116010',
             quantity: 1,
             unitCost,
-            discount,
+            gstInclusive: Boolean(req.gstInclusive),
+            discount: gstCalc.discount,
             gstRate,
-            taxableAmount: taxable,
-            gstAmount: gstAmt,
-            lineTotal,
+            taxableAmount: gstCalc.taxableAmount,
+            gstAmount: gstCalc.gstAmount,
+            lineTotal: gstCalc.finalAmount,
             vehicleDetails: req.vehicleDetails,
           });
         } else {
-          const part = req.sparePartId ? ws.spareParts[req.sparePartId] : undefined;
-          if (!part) throw new Error('Selected spare part not found in catalog.');
-          spareInventoryAdd = round2(spareInventoryAdd + taxable);
+          let part = req.sparePartId ? ws.spareParts[req.sparePartId] : undefined;
+          if (!part && req.newProductSpec && input.status === 'Finalized') {
+            part = addSparePartRecord(ws, actor, {
+              branchId: input.branchId,
+              productCategory: req.newProductSpec.productCategory,
+              name: req.newProductSpec.name,
+              sku: req.newProductSpec.sku,
+              brand: req.newProductSpec.brand,
+              model: req.newProductSpec.model,
+              serialNumber: req.newProductSpec.serialNumber,
+              description: req.newProductSpec.description,
+              category: req.newProductSpec.category || req.newProductSpec.productCategory,
+              hsnCode: req.hsnCode || '87141090',
+              gstRate,
+              unit: req.newProductSpec.unit || 'Piece',
+              purchasePrice: round2(gstCalc.taxableAmount / qty),
+              sellingPrice: req.newProductSpec.sellingPrice,
+              availableQty: 0, // will be added below via lot creation
+              minStock: req.newProductSpec.minStock ?? 5,
+              supplierId: supplier.id,
+              supplierName: supplier.name,
+              isOpeningStock: false,
+            });
+          }
+
+          const itemName = part?.name || req.newProductSpec?.name || req.name || 'Stock Item';
+          const itemSku = part?.sku || req.newProductSpec?.sku || req.sku;
+          const prodCat =
+            part?.productCategory ||
+            req.newProductSpec?.productCategory ||
+            (req.productCategory && req.productCategory !== 'Electric Vehicles'
+              ? req.productCategory
+              : 'Spare Parts');
+
+          if (!part && !req.newProductSpec) {
+            throw new Error('Selected stock item not found in catalog.');
+          }
+
+          spareInventoryAdd = round2(spareInventoryAdd + gstCalc.taxableAmount);
           lines.push({
             id: generateId('pli'),
             itemType: 'spare_part',
-            sparePartId: part.id,
-            name: part.name,
-            sku: part.sku,
-            hsnCode: req.hsnCode || part.hsnCode,
+            productCategory: prodCat,
+            sparePartId: part?.id,
+            name: itemName,
+            sku: itemSku,
+            brand: part?.brand || req.newProductSpec?.brand || req.brand,
+            model: part?.model || req.newProductSpec?.model || req.model,
+            serialNumber: req.serialNumber || req.newProductSpec?.serialNumber,
+            hsnCode: req.hsnCode || part?.hsnCode || '87141090',
             quantity: qty,
             unitCost,
-            discount,
+            gstInclusive: Boolean(req.gstInclusive),
+            discount: gstCalc.discount,
             gstRate,
-            taxableAmount: taxable,
-            gstAmount: gstAmt,
-            lineTotal,
+            taxableAmount: gstCalc.taxableAmount,
+            gstAmount: gstCalc.gstAmount,
+            lineTotal: gstCalc.finalAmount,
           });
+        }
+      }
+
+      // Requirement #5: Combined / Itemized EV Spares & Accessories on purchase
+      const effectiveSparesTotal =
+        sparesList.length > 0
+          ? round2(sparesList.reduce((s, p) => s + Number(p.amount || 0), 0))
+          : sparesCombinedAmt;
+
+      if (effectiveSparesTotal > 0) {
+        if (sparesList.length > 0) {
+          for (const sp of sparesList) {
+            const spRate = sp.gstRate ?? (input.sparesGstRate ?? 18);
+            const gstCalc = calculateGstLine({
+              unitAmount: Number(sp.amount),
+              quantity: 1,
+              gstRate: spRate,
+              gstInclusive: Boolean(input.sparesGstInclusive),
+              isTaxable: true,
+            });
+            subtotal = round2(subtotal + gstCalc.taxableAmount);
+            gstTotal = round2(gstTotal + gstCalc.gstAmount);
+            if (sp.isStockManaged && sp.linkedStockItemId && ws.spareParts[sp.linkedStockItemId]) {
+              spareInventoryAdd = round2(spareInventoryAdd + gstCalc.taxableAmount);
+            } else {
+              nonStockSparesAdd = round2(nonStockSparesAdd + gstCalc.taxableAmount);
+            }
+          }
+        } else {
+          const spRate = input.sparesGstRate ?? 18;
+          const gstCalc = calculateGstLine({
+            unitAmount: effectiveSparesTotal,
+            quantity: 1,
+            gstRate: spRate,
+            gstInclusive: Boolean(input.sparesGstInclusive),
+            isTaxable: true,
+          });
+          subtotal = round2(subtotal + gstCalc.taxableAmount);
+          gstTotal = round2(gstTotal + gstCalc.gstAmount);
+          nonStockSparesAdd = round2(nonStockSparesAdd + gstCalc.taxableAmount);
         }
       }
 
@@ -945,7 +2358,7 @@ export function processPurchase(
       if (input.paymentMethod === 'Cash') {
         paidCash = grandTotal;
         paidBank = 0;
-      } else if (input.paymentMethod === 'Bank' || input.paymentMethod === 'UPI') {
+      } else if (input.paymentMethod === 'Bank' || input.paymentMethod === 'UPI' || input.paymentMethod === 'Card') {
         paidCash = 0;
         paidBank = grandTotal;
       } else if (input.paymentMethod === 'Credit') {
@@ -967,7 +2380,9 @@ export function processPurchase(
       } else {
         const seq = ws.settings.nextPurchaseNumber;
         ws.settings.nextPurchaseNumber = seq + 1;
-        purchaseNumber = `${ws.settings.purchasePrefix}-${String(seq).padStart(4, '0')}`;
+        const prefix = ws.settings.purchasePrefix || `PUR/${ws.settings.financialYear}/`;
+        const sep = prefix.endsWith('/') || prefix.endsWith('-') ? '' : '-';
+        purchaseNumber = `${prefix}${sep}${String(seq).padStart(4, '0')}`;
       }
 
       const purchase: PurchaseRecord = {
@@ -975,12 +2390,16 @@ export function processPurchase(
         businessId: ws.profile.id,
         branchId: input.branchId,
         purchaseNumber,
+        purchaseCategory: input.purchaseCategory,
         supplierId: supplier.id,
         supplierName: supplier.name,
         supplierGstin: supplier.gstin,
         purchaseDate: input.purchaseDate || todayISO(),
         invoiceRef: input.invoiceRef?.trim() || undefined,
+        attachment: input.attachment,
         items: lines,
+        sparesCombinedAmount: effectiveSparesTotal > 0 ? effectiveSparesTotal : undefined,
+        sparesParticulars: sparesList.length > 0 ? sparesList : undefined,
         subtotal,
         discountTotal,
         gstTotal,
@@ -1003,7 +2422,7 @@ export function processPurchase(
       ws.purchases[id] = purchase;
 
       if (input.status === 'Finalized') {
-        // 1. Update stock (EV bikes & weighted-average spare parts)
+        // 1. Update stock & create StockLots preserving lot-level GST rate
         for (const line of lines) {
           if (line.itemType === 'vehicle' && line.vehicleDetails) {
             addVehicleRecord(ws, actor, {
@@ -1014,15 +2433,19 @@ export function processPurchase(
               colour: line.vehicleDetails.colour,
               chassisNumber: line.vehicleDetails.chassisNumber,
               motorNumber: line.vehicleDetails.motorNumber,
+              controllerNumber: line.vehicleDetails.controllerNumber,
               batterySerialNumber: line.vehicleDetails.batterySerialNumber,
+              chargerSerialNumber: line.vehicleDetails.chargerSerialNumber,
               purchaseCost: line.taxableAmount,
               additionalLandedCost: 0,
               sellingPrice: line.vehicleDetails.sellingPrice,
               hsnCode: line.hsnCode,
               gstRate: line.gstRate,
+              gstInclusive: false, // line.taxableAmount is already normalized
               supplierId: supplier.id,
               supplierName: supplier.name,
               purchaseDate: purchase.purchaseDate,
+              purchaseId: id,
               warrantyMonths: line.vehicleDetails.warrantyMonths,
               isOpeningStock: false,
               referenceId: id,
@@ -1043,6 +2466,29 @@ export function processPurchase(
             part.updatedAt = now;
             part.updatedBy = actor.uid;
 
+            const lot = createStockLotRecord(ws, actor, {
+              branchId: input.branchId,
+              itemId: part.id,
+              productCategory: part.productCategory || 'Spare Parts',
+              itemName: part.name,
+              sku: part.sku,
+              brand: part.brand,
+              model: line.model || part.model,
+              serialNumber: line.serialNumber,
+              hsnCode: line.hsnCode || part.hsnCode,
+              purchaseId: id,
+              purchaseNumber,
+              purchaseDate: purchase.purchaseDate,
+              supplierId: supplier.id,
+              supplierName: supplier.name,
+              quantity: line.quantity,
+              purchasePrice: effectiveUnitCost,
+              sellingPrice: part.sellingPrice,
+              gstRate: line.gstRate,
+              gstInclusive: Boolean(line.gstInclusive),
+            });
+            line.lotId = lot.id;
+
             const mvId = generateId('smv');
             ws.stockMovements[mvId] = {
               id: mvId,
@@ -1050,6 +2496,7 @@ export function processPurchase(
               branchId: input.branchId,
               itemType: 'spare_part',
               itemId: part.id,
+              lotId: lot.id,
               itemName: part.name,
               skuOrChassis: part.sku,
               movementType: 'PURCHASE',
@@ -1061,7 +2508,7 @@ export function processPurchase(
               referenceId: id,
               referenceNumber: purchaseNumber,
               date: purchase.purchaseDate,
-              notes: `Purchased from ${supplier.name}`,
+              notes: `Purchased from ${supplier.name} (Lot GST ${line.gstRate}%)`,
               createdAt: now,
               updatedAt: now,
               createdBy: actor.uid,
@@ -1071,7 +2518,75 @@ export function processPurchase(
           }
         }
 
-        // 2. Supplier Ledger (negative = we owe supplier)
+        // Update stock ONLY for itemized stock-managed particulars (generic combined amount creates zero stock!)
+        for (const sp of sparesList) {
+          if (sp.isStockManaged && sp.linkedStockItemId && ws.spareParts[sp.linkedStockItemId]) {
+            const p = ws.spareParts[sp.linkedStockItemId];
+            const spQty = Math.max(1, Number(sp.quantity || 1));
+            const spRate = sp.gstRate ?? (input.sparesGstRate ?? 18);
+            const gstCalc = calculateGstLine({
+              unitAmount: Number(sp.amount),
+              quantity: 1,
+              gstRate: spRate,
+              gstInclusive: Boolean(input.sparesGstInclusive),
+              isTaxable: true,
+            });
+            const unitCost = round2(gstCalc.taxableAmount / spQty);
+            p.purchasePrice = calculateWeightedAverageCost(p.availableQty, p.purchasePrice, spQty, unitCost);
+            p.availableQty = round2(p.availableQty + spQty);
+            p.lastPurchasePrice = unitCost;
+            p.updatedAt = now;
+
+            const lot = createStockLotRecord(ws, actor, {
+              branchId: input.branchId,
+              itemId: p.id,
+              productCategory: p.productCategory || 'Spare Parts',
+              itemName: p.name,
+              sku: p.sku,
+              brand: p.brand,
+              hsnCode: p.hsnCode,
+              purchaseId: id,
+              purchaseNumber,
+              purchaseDate: purchase.purchaseDate,
+              supplierId: supplier.id,
+              supplierName: supplier.name,
+              quantity: spQty,
+              purchasePrice: unitCost,
+              sellingPrice: p.sellingPrice,
+              gstRate: spRate,
+              gstInclusive: Boolean(input.sparesGstInclusive),
+            });
+
+            const mvId = generateId('smv');
+            ws.stockMovements[mvId] = {
+              id: mvId,
+              businessId: ws.profile.id,
+              branchId: input.branchId,
+              itemType: 'spare_part',
+              itemId: p.id,
+              lotId: lot.id,
+              itemName: p.name,
+              skuOrChassis: p.sku,
+              movementType: 'PURCHASE',
+              quantityChange: spQty,
+              unitCost,
+              totalValue: gstCalc.taxableAmount,
+              balanceAfter: p.availableQty,
+              referenceType: 'purchase',
+              referenceId: id,
+              referenceNumber: purchaseNumber,
+              date: purchase.purchaseDate,
+              notes: `Itemized stock particular on ${purchaseNumber}`,
+              createdAt: now,
+              updatedAt: now,
+              createdBy: actor.uid,
+              updatedBy: actor.uid,
+              status: 'active',
+            };
+          }
+        }
+
+        // 2. Supplier Ledger
         addPartyLedgerEntry(ws, actor.uid, {
           branchId: input.branchId,
           partyId: supplier.id,
@@ -1100,6 +2615,7 @@ export function processPurchase(
         const jeLines = [];
         if (evInventoryAdd > 0) jeLines.push(buildJournalLine('1100', evInventoryAdd, 0));
         if (spareInventoryAdd > 0) jeLines.push(buildJournalLine('1110', spareInventoryAdd, 0));
+        if (nonStockSparesAdd > 0) jeLines.push(buildJournalLine('5600', nonStockSparesAdd, 0));
         if (gstTotal > 0) jeLines.push(buildJournalLine('1300', gstTotal, 0));
         if (transport > 0) jeLines.push(buildJournalLine('5400', transport, 0));
         if (other > 0) jeLines.push(buildJournalLine('5600', other, 0));
@@ -1120,7 +2636,6 @@ export function processPurchase(
         });
         ws.journalEntries[je.id] = je;
 
-        // Record payout transactions in payments for cash/bank register
         if (paidCash > 0) {
           const pmtId = generateId('pmt');
           ws.payments[pmtId] = {
@@ -1135,6 +2650,7 @@ export function processPurchase(
             amount: paidCash,
             partyId: supplier.id,
             partyName: supplier.name,
+            linkedPurchaseId: id,
             description: `Payment for Purchase ${purchaseNumber} (Cash)`,
             operationId: `op_pay_${purchase.id}_cash`,
             status: 'active',
@@ -1158,6 +2674,7 @@ export function processPurchase(
             amount: paidBank,
             partyId: supplier.id,
             partyName: supplier.name,
+            linkedPurchaseId: id,
             description: `Payment for Purchase ${purchaseNumber} (${input.paymentMethod})`,
             operationId: `op_pay_${purchase.id}_bank`,
             status: 'active',
@@ -1172,7 +2689,7 @@ export function processPurchase(
           action: 'PURCHASE_FINALIZED',
           entityType: 'purchase',
           entityId: id,
-          summary: `Finalized ${purchaseNumber} from ${supplier.name} (Total: ₹${grandTotal})`,
+          summary: `Finalized ${purchaseNumber} from ${supplier.name} (Total: ₹${grandTotal})${input.attachment ? ` · PDF: ${input.attachment.fileName}` : ''}`,
           branchId: input.branchId,
         });
       }
@@ -1182,6 +2699,53 @@ export function processPurchase(
   );
 
   return { purchase: result, deduplicated };
+}
+
+export function attachOrReplacePurchasePdf(
+  state: BusinessDatabaseState,
+  actor: Pick<UserAccount, 'uid' | 'name' | 'role' | 'email'>,
+  purchaseId: string,
+  nextAttachment: Omit<PurchaseAttachmentRecord, 'version' | 'history'>
+): PurchaseRecord {
+  const pur = state.purchases[purchaseId];
+  if (!pur) throw new Error('Purchase record not found.');
+  const now = Date.now();
+
+  const existing = pur.attachment;
+  const nextVersion = (existing?.version || 0) + 1;
+  const history = existing?.history ? [...existing.history] : [];
+  if (existing) {
+    history.push({
+      version: existing.version,
+      fileName: existing.fileName,
+      contentType: existing.contentType,
+      sizeBytes: existing.sizeBytes,
+      storagePath: existing.storagePath,
+      downloadUrl: existing.downloadUrl,
+      uploadedAt: existing.uploadedAt,
+      uploadedBy: existing.uploadedBy,
+      replacedAt: now,
+      replacedBy: actor.email || actor.uid,
+    });
+  }
+
+  pur.attachment = {
+    ...nextAttachment,
+    version: nextVersion,
+    history,
+  };
+  pur.updatedAt = now;
+  pur.updatedBy = actor.uid;
+
+  appendAuditLog(state, actor, {
+    action: existing ? 'PURCHASE_PDF_REPLACED' : 'PURCHASE_PDF_ATTACHED',
+    entityType: 'purchase',
+    entityId: pur.id,
+    summary: `${existing ? `Replaced purchase PDF (v${nextVersion})` : 'Attached purchase PDF'}: ${nextAttachment.fileName} on ${pur.purchaseNumber}`,
+    branchId: pur.branchId,
+  });
+
+  return pur;
 }
 
 export function returnPurchase(
@@ -1197,7 +2761,6 @@ export function returnPurchase(
     const now = Date.now();
     const today = todayISO();
 
-    // Validate stock availability before reversing
     for (const line of pur.items) {
       if (line.itemType === 'spare_part' && line.sparePartId) {
         const part = ws.spareParts[line.sparePartId];
@@ -1234,10 +2797,10 @@ export function returnPurchase(
       }
     }
 
-    // Reverse stock
     for (const line of pur.items) {
       if (line.itemType === 'spare_part' && line.sparePartId) {
         const part = ws.spareParts[line.sparePartId];
+        deductStockFromLots(ws, part.id, line.quantity, line.lotId);
         part.availableQty = round2(part.availableQty - line.quantity);
         part.updatedAt = now;
         const mvId = generateId('smv');
@@ -1247,6 +2810,7 @@ export function returnPurchase(
           branchId: pur.branchId,
           itemType: 'spare_part',
           itemId: part.id,
+          lotId: line.lotId,
           itemName: part.name,
           skuOrChassis: part.sku,
           movementType: 'PURCHASE_RETURN',
@@ -1323,7 +2887,6 @@ export function returnPurchase(
       ws.journalEntries[revJe.id] = revJe;
     }
 
-    // Void associated payout transactions from payments register
     for (const [pmtId, pmt] of Object.entries(ws.payments)) {
       if (pmt.referenceNumber === `PAY-${pur.purchaseNumber}`) {
         delete ws.payments[pmtId];
@@ -1352,6 +2915,9 @@ export interface RecordMoneyInput {
   amount: number;
   partyId?: string;
   expenseAccountCode?: ExpenseAccountCode;
+  expenseCategory?: ExpenseCategoryLabel;
+  reason?: string;
+  authorizedByOwner?: boolean;
   description: string;
 }
 
@@ -1369,11 +2935,29 @@ export function recordMoneyTransaction(
         throw new Error('Transaction amount must be greater than zero.');
       }
 
+      // Requirement #9: Reason is compulsory for Expense entries
+      if (input.category === 'Expense') {
+        if (!input.reason || input.reason.trim().length < 2) {
+          throw new Error('A clear Reason is mandatory when recording an Expense.');
+        }
+      }
+
+      // Requirement #10: Owner Withdrawal requires reason + owner authorization
+      if (input.category === 'Owner Withdrawal') {
+        if (!input.reason || input.reason.trim().length < 2) {
+          throw new Error('Reason is mandatory for Owner Withdrawal.');
+        }
+        if (!input.authorizedByOwner) {
+          throw new Error('Owner authorization is required before confirming an Owner Withdrawal.');
+        }
+      }
+
       const cashOrBankCode = input.mode === 'Cash' ? '1001' : '1002';
       const party = input.partyId ? ws.parties[input.partyId] : undefined;
       const partyRequiredCategories: MoneyCategory[] = [
         'Customer Payment',
         'Supplier Payment',
+        'Dealer Payment',
         'Money Lent',
         'Money Borrowed',
         'Advance Paid',
@@ -1387,9 +2971,12 @@ export function recordMoneyTransaction(
       let journalLines = [];
       let ledgerDelta = 0;
       let ledgerType: PartyLedgerEntry['entryType'] | null = null;
+      let resolvedExpCode = input.expenseAccountCode;
+      let resolvedExpCategory = input.expenseCategory;
 
       switch (input.category) {
         case 'Customer Payment':
+        case 'Dealer Payment':
           direction = 'IN';
           journalLines = [
             buildJournalLine(cashOrBankCode, amount, 0),
@@ -1411,7 +2998,17 @@ export function recordMoneyTransaction(
 
         case 'Expense': {
           direction = 'OUT';
-          const expCode = input.expenseAccountCode || '5600';
+          if (!resolvedExpCode && resolvedExpCategory) {
+            const matched = EXPENSE_ACCOUNTS.find((e) => e.category === resolvedExpCategory);
+            if (matched) resolvedExpCode = matched.code as ExpenseAccountCode;
+          }
+          const expCode = resolvedExpCode || '5600';
+          resolvedExpCode = expCode;
+          if (!resolvedExpCategory) {
+            resolvedExpCategory =
+              (EXPENSE_ACCOUNTS.find((e) => e.code === expCode)?.category as ExpenseCategoryLabel) ||
+              'Other';
+          }
           journalLines = [
             buildJournalLine(expCode, amount, 0),
             buildJournalLine(cashOrBankCode, 0, amount),
@@ -1425,7 +3022,7 @@ export function recordMoneyTransaction(
             buildJournalLine('1210', amount, 0),
             buildJournalLine(cashOrBankCode, 0, amount),
           ];
-          ledgerDelta = amount; // Party owes us more
+          ledgerDelta = amount;
           ledgerType = 'MONEY_LENT';
           break;
 
@@ -1435,7 +3032,7 @@ export function recordMoneyTransaction(
             buildJournalLine(cashOrBankCode, amount, 0),
             buildJournalLine('2010', 0, amount),
           ];
-          ledgerDelta = -amount; // We owe party more
+          ledgerDelta = -amount;
           ledgerType = 'MONEY_BORROWED';
           break;
 
@@ -1514,6 +3111,7 @@ export function recordMoneyTransaction(
       const now = Date.now();
       const id = generateId('pay');
       const refNum = `TXN-${now.toString().slice(-6)}`;
+      const cleanDesc = input.description?.trim() || input.reason?.trim() || input.category;
 
       const payment: PaymentTransactionRecord = {
         id,
@@ -1523,12 +3121,20 @@ export function recordMoneyTransaction(
         date: input.date || todayISO(),
         direction,
         category: input.category,
-        mode: input.category === 'Cash to Bank' ? 'Cash' : input.category === 'Bank to Cash' ? 'Bank' : input.mode,
+        mode:
+          input.category === 'Cash to Bank'
+            ? 'Cash'
+            : input.category === 'Bank to Cash'
+            ? 'Bank'
+            : input.mode,
         amount,
         partyId: party?.id,
         partyName: party?.name,
-        expenseAccountCode: input.expenseAccountCode,
-        description: input.description.trim(),
+        expenseAccountCode: resolvedExpCode,
+        expenseCategory: resolvedExpCategory,
+        reason: input.reason?.trim() || undefined,
+        authorizedByOwner: input.category === 'Owner Withdrawal' ? true : undefined,
+        description: cleanDesc,
         operationId: input.operationId,
         createdAt: now,
         updatedAt: now,
@@ -1557,7 +3163,7 @@ export function recordMoneyTransaction(
         date: payment.date,
         sourceType: 'PAYMENT',
         sourceId: id,
-        narration: `${input.category}${party ? ` (${party.name})` : ''} - ${payment.description}`,
+        narration: `${input.category}${party ? ` (${party.name})` : ''} - ${payment.description}${payment.reason ? ` [Reason: ${payment.reason}]` : ''}`,
         lines: journalLines,
         actorUid: actor.uid,
         operationId: input.operationId,
@@ -1565,10 +3171,10 @@ export function recordMoneyTransaction(
       ws.journalEntries[je.id] = je;
 
       appendAuditLog(ws, actor, {
-        action: 'MONEY_TRANSACTION',
+        action: input.category === 'Owner Withdrawal' ? 'OWNER_WITHDRAWAL' : 'MONEY_TRANSACTION',
         entityType: 'payment',
         entityId: id,
-        summary: `${input.category} of ₹${amount} via ${payment.mode}`,
+        summary: `${input.category} of ₹${amount} via ${payment.mode}${payment.reason ? ` — Reason: ${payment.reason}` : ''}`,
         branchId: input.branchId,
       });
 
@@ -1642,7 +3248,6 @@ export function submitDailyClosing(
     const id = generateId('cls');
     let reconciliationEntryId: string | undefined;
 
-    // If cash difference exists, post an explicit authorized reconciliation journal entry
     if (Math.abs(cashDiff) >= 0.01) {
       const absDiff = round2(Math.abs(cashDiff));
       const je = createBalancedJournalEntry({
@@ -1723,11 +3328,14 @@ export interface OpeningBalanceImportPayload {
     colour: string;
     chassisNumber?: string;
     motorNumber?: string;
+    controllerNumber?: string;
     batterySerialNumber?: string;
+    chargerSerialNumber?: string;
     purchaseCost: number;
     sellingPrice: number;
   }>;
   spareParts?: Array<{
+    productCategory?: Exclude<StockCategory, 'Electric Vehicles'>;
     name: string;
     sku: string;
     category: string;
@@ -1792,7 +3400,9 @@ export function importOpeningBalances(
         colour: v.colour,
         chassisNumber: v.chassisNumber,
         motorNumber: v.motorNumber,
+        controllerNumber: v.controllerNumber,
         batterySerialNumber: v.batterySerialNumber,
+        chargerSerialNumber: v.chargerSerialNumber,
         purchaseCost: v.purchaseCost,
         additionalLandedCost: 0,
         sellingPrice: v.sellingPrice,
@@ -1813,6 +3423,7 @@ export function importOpeningBalances(
       addSparePartRecord(ws, actor, {
         branchId: payload.branchId,
         ...p,
+        purchaseDate: date,
         isOpeningStock: true,
         operationId: generateId('op'),
       });
@@ -1862,10 +3473,6 @@ export interface AddCashAndBankInput {
   description?: string;
 }
 
-/**
- * Adds cash in hand and/or bank account balances directly with a balanced double-entry
- * journal against Capital Introduced or Opening Equity, and posts to the payments register.
- */
 export function addCashAndBankBalances(
   state: BusinessDatabaseState,
   actor: Pick<UserAccount, 'uid' | 'name' | 'role'>,

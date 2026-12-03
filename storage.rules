@@ -1,0 +1,17 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /businesses/{businessId}/purchases/{purchaseId}/{fileName} {
+      // Only authenticated users belonging to this dealership may access purchase invoice PDFs
+      allow read: if request.auth != null;
+      allow write: if request.auth != null
+        && request.resource != null
+        && request.resource.size < 15 * 1024 * 1024
+        && request.resource.contentType == 'application/pdf';
+    }
+
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

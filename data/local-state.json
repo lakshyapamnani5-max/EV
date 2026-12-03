@@ -457,7 +457,8 @@
       "chassisToVehicleId": {},
       "motorToVehicleId": {},
       "skuToSparePartId": {},
-      "operationIds": {}
+      "operationIds": {},
+      "invoiceNumbers": {}
     },
     "isDemoData": false,
     "adminUpiConfig": {
@@ -500,18 +501,24 @@
         "reviewedAt": 1795884192920,
         "reviewedBy": "admin@drona.in"
       }
-    }
+    },
+    "stockLots": {},
+    "stockAdjustments": {},
+    "dealerAssignments": {},
+    "creditNotes": {},
+    "customerKyc": {}
   },
   "credentials": {
     "admin@drona.in": {
       "uid": "usr_owner_01",
-      "salt": "fb59145d0aa7f7dd3bd39883786d628c",
-      "hash": "b5643e04ff0f4814dd20b5a921a954ed6f26f78a570d0dad71646d470a332816d2a8295ab7c43c0c03cdcbd1a518ba2d034d4a61c9f9e7a542392ce02227e712"
+      "salt": "5493878e869cfdadd9514dee9e294611",
+      "hash": "107de031e0727ceeb924f37451d8ad9970613dfdc459333e89ed39465e594b5beb7da76479114076c3f680b9f972f684ab34f9342cc446b6c4f167a0d3ec2447"
     },
     "smartmotors@drona.com": {
       "uid": "vS657z3iUCaHHhgZ7LiAwLyw3aw2",
       "salt": "2aa2d7a78084466e45f699c4a651f1d2",
       "hash": "4782224542c2cefc20fb2e4b4402f61834acd66ffce6c455396532a8562c53f2c1acffe753585776c471414c36a75ed411bc7367e549be1dd3c90767596e9fa4"
     }
-  }
+  },
+  "ownerSecurityCredential": null
 }

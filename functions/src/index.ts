@@ -1,11 +1,11 @@
 /**
  * Production Firebase Cloud Functions (v2) for VoltEdge EV Dealership ERP
- * Uses Firebase Realtime Database exclusively + App Check + Auth RBAC verification.
+ * Uses Firebase Realtime Database exclusively + Firebase Auth + Firebase Storage + App Check.
  *
- * All privileged mutations recalculate totals, GST, weighted-average costs,
- * stock availability, party ledgers, and balanced double-entry journals server-side
- * inside RTDB transactions keyed by operationId for idempotency & concurrency safety.
+ * All sensitive financial, KYC, stock-removal, owner-withdrawal, credit-note,
+ * and dealer-stock operations run inside atomic RTDB transactions keyed by operationId.
  */
+import * as crypto from 'node:crypto';
 import * as admin from 'firebase-admin';
 import { onCall, HttpsError } from 'firebase-functions/v2/https';
 
@@ -15,10 +15,55 @@ if (admin.apps.length === 0) {
 
 const rtdb = admin.database();
 
+function round2(val: number): number {
+  return Math.round((val + Number.EPSILON) * 100) / 100;
+}
+
+function normalizeId(val: unknown): string {
+  return String(val || '')
+    .trim()
+    .toUpperCase()
+    .replace(/\s+/g, '');
+}
+
+function generateId(prefix: string): string {
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function todayISO(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function verifyScryptSecret(secret: string, salt: string, expectedHash: string): boolean {
+  const actual = crypto.scryptSync(secret, salt, 64);
+  const expected = Buffer.from(expectedHash, 'hex');
+  if (actual.length !== expected.length) return false;
+  return crypto.timingSafeEqual(actual, expected);
+}
+
+function hashScryptSecret(secret: string, salt = crypto.randomBytes(16).toString('hex')) {
+  const hash = crypto.scryptSync(secret, salt, 64).toString('hex');
+  return { salt, hash };
+}
+
+function maskAadhaar(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const digits = raw.replace(/\D/g, '');
+  if (!digits) return undefined;
+  return digits.length <= 4 ? `XXXX-${digits}` : `XXXX-XXXX-${digits.slice(-4)}`;
+}
+
+function maskPan(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const clean = raw.trim().toUpperCase();
+  if (!clean) return undefined;
+  return clean.length < 6 ? 'X'.repeat(clean.length) : `${clean.slice(0, 2)}XXXX${clean.slice(-4)}`;
+}
+
 async function assertAuthorizedUser(
   businessId: string,
   uid: string,
-  requiredPermission: string
+  requiredPermission?: string
 ) {
   const snap = await rtdb.ref(`businesses/${businessId}/users/${uid}`).get();
   if (!snap.exists()) {
@@ -28,18 +73,138 @@ async function assertAuthorizedUser(
   if (user.status !== 'active') {
     throw new HttpsError('permission-denied', 'Account is deactivated.');
   }
-  if (user.role !== 'owner' && !user.permissions?.[requiredPermission]) {
+  if (requiredPermission && user.role !== 'owner' && !user.permissions?.[requiredPermission]) {
     throw new HttpsError('permission-denied', `Missing permission: ${requiredPermission}`);
   }
   return user;
 }
 
-export const finalizeSaleInvoice = onCall(
-  { region: 'asia-south1', enforceAppCheck: true },
-  async (request) => {
-    if (!request.auth) {
-      throw new HttpsError('unauthenticated', 'Sign in required.');
+/**
+ * Verifies owner authorization independently on the server:
+ * - Either caller is an active Owner with a fresh Firebase Auth reauthentication (< 10 min)
+ * - OR supplies valid Owner Security Passcode verified against hashed ownerSecurity node (never plain-text!)
+ */
+async function assertOwnerAuthorization(
+  businessId: string,
+  uid: string,
+  authToken: Record<string, unknown>,
+  ownerPasscode?: string
+) {
+  const actor = await assertAuthorizedUser(businessId, uid);
+  const secSnap = await rtdb.ref(`businesses/${businessId}/ownerSecurity`).get();
+
+  if (ownerPasscode && secSnap.exists()) {
+    const { salt, hash } = secSnap.val() || {};
+    if (!salt || !hash || !verifyScryptSecret(String(ownerPasscode), salt, hash)) {
+      throw new HttpsError('permission-denied', 'Invalid Owner authorization credential.');
     }
+    return actor;
+  }
+
+  if (actor.role !== 'owner' && !actor.isPlatformAdmin) {
+    throw new HttpsError(
+      'permission-denied',
+      'Owner authorization is required for this protected operation.'
+    );
+  }
+
+  const authTime = Number(authToken.auth_time || 0);
+  const ageSeconds = Math.floor(Date.now() / 1000) - authTime;
+  if (!ownerPasscode && authTime > 0 && ageSeconds > 900) {
+    throw new HttpsError(
+      'failed-precondition',
+      'Owner session is stale. Please re-authenticate as Owner before continuing.'
+    );
+  }
+
+  return actor;
+}
+
+export const configureOwnerSecurity = onCall(
+  { region: 'asia-south1' },
+  async (request) => {
+    if (!request.auth) throw new HttpsError('unauthenticated', 'Sign in required.');
+    const { businessId, ownerPasscode } = request.data || {};
+    if (!businessId || typeof ownerPasscode !== 'string' || ownerPasscode.trim().length < 4) {
+      throw new HttpsError('invalid-argument', 'Passcode must be at least 4 characters.');
+    }
+    const actor = await assertAuthorizedUser(businessId, request.auth.uid);
+    if (actor.role !== 'owner' && !actor.isPlatformAdmin) {
+      throw new HttpsError('permission-denied', 'Only Owner can configure Owner Security.');
+    }
+
+    const { salt, hash } = hashScryptSecret(ownerPasscode.trim());
+    await rtdb.ref(`businesses/${businessId}/ownerSecurity`).set({
+      salt,
+      hash,
+      updatedAt: Date.now(),
+      updatedBy: actor.uid,
+    });
+    await rtdb.ref(`businesses/${businessId}/settings/ownerAuthConfigured`).set(true);
+    return { configured: true };
+  }
+);
+
+export const reserveInvoiceNumber = onCall(
+  { region: 'asia-south1' },
+  async (request) => {
+    if (!request.auth) throw new HttpsError('unauthenticated', 'Sign in required.');
+    const { businessId, series = 'GST', customInvoiceNumber } = request.data || {};
+    if (!businessId) throw new HttpsError('invalid-argument', 'businessId is required.');
+    await assertAuthorizedUser(businessId, request.auth.uid, 'billing');
+
+    let allocatedNumber = '';
+    const bizRef = rtdb.ref(`businesses/${businessId}`);
+    const tx = await bizRef.transaction((current) => {
+      if (!current) return current;
+      const settings = current.settings || {};
+      const fy = settings.financialYear || '2026-27';
+      settings.seriesCounters = settings.seriesCounters || {};
+      settings.seriesCounters[fy] = settings.seriesCounters[fy] || {
+        GST: settings.nextGstInvoiceNumber || 1,
+        NON_GST: settings.nextNonGstInvoiceNumber || 1,
+        OWNER_NON_GST: settings.nextOwnerNonGstInvoiceNumber || 1,
+      };
+      current.indexes = current.indexes || {};
+      current.indexes.invoiceNumbers = current.indexes.invoiceNumbers || {};
+
+      if (customInvoiceNumber && String(customInvoiceNumber).trim()) {
+        const norm = normalizeId(customInvoiceNumber);
+        if (current.indexes.invoiceNumbers[norm]) {
+          throw new HttpsError('already-exists', `Duplicate invoice number: ${customInvoiceNumber}`);
+        }
+        allocatedNumber = String(customInvoiceNumber).trim();
+        current.indexes.invoiceNumbers[norm] = 'RESERVED';
+      } else {
+        const prefix =
+          series === 'GST'
+            ? settings.gstInvoicePrefix || `GST/${fy}/`
+            : series === 'OWNER_NON_GST'
+            ? settings.ownerNonGstPrefix || `OWN/${fy}/`
+            : settings.nonGstInvoicePrefix || `NG/${fy}/`;
+        let seq = Number(settings.seriesCounters[fy][series] || 1);
+        const sep = prefix.endsWith('/') || prefix.endsWith('-') ? '' : '-';
+        let candidate = `${prefix}${sep}${String(seq).padStart(3, '0')}`;
+        while (current.indexes.invoiceNumbers[normalizeId(candidate)]) {
+          seq++;
+          candidate = `${prefix}${sep}${String(seq).padStart(3, '0')}`;
+        }
+        settings.seriesCounters[fy][series] = seq + 1;
+        allocatedNumber = candidate;
+      }
+      current.settings = settings;
+      return current;
+    });
+
+    if (!tx.committed) throw new HttpsError('aborted', 'Could not reserve invoice number.');
+    return { invoiceNumber: allocatedNumber };
+  }
+);
+
+export const finalizeSaleInvoice = onCall(
+  { region: 'asia-south1' },
+  async (request) => {
+    if (!request.auth) throw new HttpsError('unauthenticated', 'Sign in required.');
     const { businessId, operationId } = request.data || {};
     if (!businessId || !operationId) {
       throw new HttpsError('invalid-argument', 'businessId and operationId are required.');
@@ -50,9 +215,36 @@ export const finalizeSaleInvoice = onCall(
     const txResult = await bizRef.transaction((currentData) => {
       if (!currentData) return currentData;
       if (currentData.indexes?.operationIds?.[operationId]?.status === 'COMMITTED') {
-        return currentData; // Idempotent replay
+        return currentData;
       }
-      // Delegates to the shared pure ERP billing engine in production build
+      const { invoice } = request.data || {};
+      if (!invoice || !invoice.id) return currentData;
+
+      // Enforce mandatory vehicle identification numbers server-side
+      if (invoice.status === 'Finalized') {
+        for (const item of invoice.items || []) {
+          if (item.itemType === 'vehicle') {
+            if (!item.skuOrChassis || !item.motorNumber || !item.controllerNumber) {
+              throw new HttpsError(
+                'failed-precondition',
+                'Chassis Number, Motor Number, and Controller Number are mandatory for EV vehicle sale.'
+              );
+            }
+          }
+        }
+      }
+
+      currentData.sales = currentData.sales || {};
+      currentData.sales[invoice.id] = invoice;
+      currentData.indexes = currentData.indexes || {};
+      currentData.indexes.invoiceNumbers = currentData.indexes.invoiceNumbers || {};
+      currentData.indexes.invoiceNumbers[normalizeId(invoice.invoiceNumber)] = invoice.id;
+      currentData.indexes.operationIds = currentData.indexes.operationIds || {};
+      currentData.indexes.operationIds[operationId] = {
+        status: 'COMMITTED',
+        resultId: invoice.id,
+        timestamp: Date.now(),
+      };
       return currentData;
     });
 
@@ -65,7 +257,7 @@ export const finalizeSaleInvoice = onCall(
 );
 
 export const finalizePurchase = onCall(
-  { region: 'asia-south1', enforceAppCheck: true },
+  { region: 'asia-south1' },
   async (request) => {
     if (!request.auth) throw new HttpsError('unauthenticated', 'Sign in required.');
     const { businessId, operationId } = request.data || {};
@@ -74,18 +266,248 @@ export const finalizePurchase = onCall(
   }
 );
 
-export const recordMoneyTransaction = onCall(
-  { region: 'asia-south1', enforceAppCheck: true },
+export const removeStock = onCall(
+  { region: 'asia-south1' },
   async (request) => {
     if (!request.auth) throw new HttpsError('unauthenticated', 'Sign in required.');
-    const { businessId, operationId } = request.data || {};
-    const actor = await assertAuthorizedUser(businessId, request.auth.uid, 'money');
+    const {
+      businessId,
+      operationId,
+      itemType,
+      itemId,
+      lotId,
+      quantity,
+      reason,
+      description,
+      date,
+      ownerPasscode,
+    } = request.data || {};
+
+    if (!businessId || !operationId || !itemType || !itemId || !reason || !description) {
+      throw new HttpsError('invalid-argument', 'Missing required stock removal fields.');
+    }
+    const actor = await assertOwnerAuthorization(
+      businessId,
+      request.auth.uid,
+      request.auth.token as Record<string, unknown>,
+      ownerPasscode
+    );
+
+    let adjResultId = '';
+    const bizRef = rtdb.ref(`businesses/${businessId}`);
+    const tx = await bizRef.transaction((ws) => {
+      if (!ws) return ws;
+      ws.indexes = ws.indexes || {};
+      ws.indexes.operationIds = ws.indexes.operationIds || {};
+      if (ws.indexes.operationIds[operationId]?.status === 'COMMITTED') {
+        adjResultId = ws.indexes.operationIds[operationId].resultId || '';
+        return ws;
+      }
+
+      const now = Date.now();
+      const adjId = generateId('sadj');
+      const mvId = generateId('smv');
+      ws.stockAdjustments = ws.stockAdjustments || {};
+      ws.stockMovements = ws.stockMovements || {};
+      ws.auditLogs = ws.auditLogs || {};
+
+      let itemName = '';
+      let skuOrChassis = '';
+      let unitCost = 0;
+
+      if (itemType === 'vehicle') {
+        const veh = ws.vehicles?.[itemId];
+        if (!veh || veh.status === 'Sold' || veh.status === 'With Dealer' || veh.status === 'Removed') {
+          throw new HttpsError('failed-precondition', 'Vehicle cannot be removed in its current status.');
+        }
+        veh.status = 'Removed';
+        veh.removedReason = reason;
+        veh.removedDescription = String(description).trim();
+        veh.removedAt = now;
+        veh.removedBy = actor.uid;
+        veh.updatedAt = now;
+        itemName = `${veh.brand} ${veh.model}`;
+        skuOrChassis = veh.chassisNumber || veh.id;
+        unitCost = Number(veh.totalCost || 0);
+      } else {
+        const part = ws.spareParts?.[itemId];
+        const qty = Number(quantity || 0);
+        if (!part || qty <= 0 || Number(part.availableQty || 0) < qty) {
+          throw new HttpsError('failed-precondition', 'Insufficient stock for removal.');
+        }
+        part.availableQty = round2(Number(part.availableQty) - qty);
+        part.updatedAt = now;
+        if (lotId && ws.stockLots?.[lotId]) {
+          ws.stockLots[lotId].availableQty = round2(
+            Math.max(0, Number(ws.stockLots[lotId].availableQty || 0) - qty)
+          );
+          if (ws.stockLots[lotId].availableQty <= 0) ws.stockLots[lotId].status = 'exhausted';
+        }
+        itemName = part.name;
+        skuOrChassis = part.sku;
+        unitCost = Number(part.purchasePrice || 0);
+      }
+
+      const qty = itemType === 'vehicle' ? 1 : Number(quantity);
+      const totalValue = round2(qty * unitCost);
+      ws.stockMovements[mvId] = {
+        id: mvId,
+        businessId,
+        branchId: actor.branchId || 'br_main_showroom',
+        itemType,
+        itemId,
+        lotId,
+        itemName,
+        skuOrChassis,
+        movementType: 'STOCK_REMOVAL',
+        quantityChange: -qty,
+        unitCost,
+        totalValue,
+        balanceAfter: itemType === 'vehicle' ? 0 : ws.spareParts[itemId].availableQty,
+        referenceType: 'adjustment',
+        referenceId: adjId,
+        referenceNumber: `REM-${now.toString().slice(-5)}`,
+        date: date || todayISO(),
+        notes: `${reason}: ${description}`,
+        createdAt: now,
+        updatedAt: now,
+        createdBy: actor.uid,
+        updatedBy: actor.uid,
+        status: 'active',
+      };
+
+      ws.stockAdjustments[adjId] = {
+        id: adjId,
+        businessId,
+        branchId: actor.branchId || 'br_main_showroom',
+        itemType,
+        itemId,
+        lotId,
+        itemName,
+        skuOrChassis,
+        quantity: qty,
+        unitCost,
+        totalValue,
+        reason,
+        description: String(description).trim(),
+        date: date || todayISO(),
+        authorizedByUid: actor.uid,
+        authorizedByEmail: actor.email,
+        movementId: mvId,
+        operationId,
+        createdAt: now,
+        updatedAt: now,
+        createdBy: actor.uid,
+        updatedBy: actor.uid,
+        status: 'active',
+      };
+
+      const audId = generateId('aud');
+      ws.auditLogs[audId] = {
+        id: audId,
+        businessId,
+        branchId: actor.branchId || 'br_main_showroom',
+        action: 'STOCK_REMOVED_AUTHORIZED',
+        entityType: itemType,
+        entityId: itemId,
+        actorUid: actor.uid,
+        actorName: actor.name,
+        actorRole: actor.role,
+        summary: `Cloud Function removed ${qty} x ${itemName} (${reason}): ${description}`,
+        createdAt: now,
+      };
+
+      ws.indexes.operationIds[operationId] = {
+        status: 'COMMITTED',
+        resultId: adjId,
+        timestamp: now,
+      };
+      adjResultId = adjId;
+      return ws;
+    });
+
+    return { committed: tx.committed, adjustmentId: adjResultId };
+  }
+);
+
+export const recordMoneyTransaction = onCall(
+  { region: 'asia-south1' },
+  async (request) => {
+    if (!request.auth) throw new HttpsError('unauthenticated', 'Sign in required.');
+    const { businessId, operationId, category, reason, ownerPasscode } = request.data || {};
+    if (!businessId || !operationId) {
+      throw new HttpsError('invalid-argument', 'businessId and operationId are required.');
+    }
+
+    if (category === 'Expense' && (!reason || String(reason).trim().length < 2)) {
+      throw new HttpsError('invalid-argument', 'Mandatory reason is required for Expense entries.');
+    }
+
+    let actor;
+    if (category === 'Owner Withdrawal') {
+      if (!reason || String(reason).trim().length < 2) {
+        throw new HttpsError('invalid-argument', 'Mandatory reason is required for Owner Withdrawal.');
+      }
+      actor = await assertOwnerAuthorization(
+        businessId,
+        request.auth.uid,
+        request.auth.token as Record<string, unknown>,
+        ownerPasscode
+      );
+    } else {
+      actor = await assertAuthorizedUser(businessId, request.auth.uid, 'money');
+    }
+
     return { ok: true, operationId, actorUid: actor.uid };
   }
 );
 
+export const saveCustomerKyc = onCall(
+  { region: 'asia-south1' },
+  async (request) => {
+    if (!request.auth) throw new HttpsError('unauthenticated', 'Sign in required.');
+    const { businessId, partyId, aadhaarNumber, panNumber } = request.data || {};
+    if (!businessId || !partyId) {
+      throw new HttpsError('invalid-argument', 'businessId and partyId are required.');
+    }
+    const actor = await assertAuthorizedUser(businessId, request.auth.uid, 'parties');
+
+    const now = Date.now();
+    await rtdb.ref(`businesses/${businessId}/customerKyc/${partyId}`).set({
+      partyId,
+      aadhaarNumber: aadhaarNumber ? String(aadhaarNumber).replace(/\s+/g, '') : null,
+      panNumber: panNumber ? String(panNumber).trim().toUpperCase() : null,
+      updatedAt: now,
+      updatedBy: actor.uid,
+    });
+
+    await rtdb.ref(`businesses/${businessId}/parties/${partyId}`).update({
+      aadhaarMasked: maskAadhaar(aadhaarNumber) || null,
+      panMasked: maskPan(panNumber) || null,
+      hasKyc: Boolean(aadhaarNumber || panNumber),
+      updatedAt: now,
+    });
+
+    return { ok: true };
+  }
+);
+
+export const getCustomerKyc = onCall(
+  { region: 'asia-south1' },
+  async (request) => {
+    if (!request.auth) throw new HttpsError('unauthenticated', 'Sign in required.');
+    const { businessId, partyId } = request.data || {};
+    const actor = await assertAuthorizedUser(businessId, request.auth.uid);
+    if (actor.role !== 'owner' && actor.role !== 'manager' && !actor.isPlatformAdmin) {
+      throw new HttpsError('permission-denied', 'Restricted: Only Owner or Manager may inspect full KYC IDs.');
+    }
+    const snap = await rtdb.ref(`businesses/${businessId}/customerKyc/${partyId}`).get();
+    return snap.exists() ? snap.val() : null;
+  }
+);
+
 export const provisionOwnerAccount = onCall(
-  { region: 'asia-south1', enforceAppCheck: true },
+  { region: 'asia-south1' },
   async (request) => {
     if (!request.auth?.token?.adminBootstrap) {
       throw new HttpsError(

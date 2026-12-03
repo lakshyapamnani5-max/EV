@@ -64,6 +64,7 @@ export function SettingsPage() {
 
   const [profileForm, setProfileForm] = useState({
     businessName: state?.profile.businessName || '',
+    proprietorName: state?.profile.proprietorName || '',
     address: state?.profile.address || '',
     mobile: state?.profile.mobile || '',
     email: state?.profile.email || '',
@@ -73,10 +74,30 @@ export function SettingsPage() {
     branchAddress: primaryBranch?.address || '',
     branchContact: primaryBranch?.contactNumber || '',
     financialYear: state?.settings.financialYear || '2026-27',
-    gstInvoicePrefix: state?.settings.gstInvoicePrefix || 'VE-GST-2627',
-    nonGstInvoicePrefix: state?.settings.nonGstInvoicePrefix || 'VE-NG-2627',
-    purchasePrefix: state?.settings.purchasePrefix || 'VE-PUR-2627',
+    gstInvoicePrefix: state?.settings.gstInvoicePrefix || 'GST/2026-27/',
+    nonGstInvoicePrefix: state?.settings.nonGstInvoicePrefix || 'NG/2026-27/',
+    ownerNonGstPrefix: state?.settings.ownerNonGstPrefix || 'OWN/2026-27/',
+    creditNotePrefix: state?.settings.creditNotePrefix || 'CN/2026-27/',
+    purchasePrefix: state?.settings.purchasePrefix || 'PUR/2026-27/',
+    gstCounter: String(
+      state?.settings.seriesCounters?.[state?.settings.financialYear || '2026-27']?.GST ??
+        Math.max(0, (state?.settings.nextGstInvoiceNumber || 1) - 1)
+    ),
+    nonGstCounter: String(
+      state?.settings.seriesCounters?.[state?.settings.financialYear || '2026-27']?.NON_GST ??
+        Math.max(0, (state?.settings.nextNonGstInvoiceNumber || 1) - 1)
+    ),
+    ownerNonGstCounter: String(
+      state?.settings.seriesCounters?.[state?.settings.financialYear || '2026-27']
+        ?.OWNER_NON_GST ?? Math.max(0, (state?.settings.nextOwnerNonGstInvoiceNumber || 1) - 1)
+    ),
   });
+
+  // Owner Security Configuration (§7 & §10)
+  const [ownerCurrentPass, setOwnerCurrentPass] = useState('');
+  const [ownerNewPasscode, setOwnerNewPasscode] = useState('');
+  const [ownerConfirmPasscode, setOwnerConfirmPasscode] = useState('');
+  const [savingOwnerSecurity, setSavingOwnerSecurity] = useState(false);
 
   // Add Staff Modal
   const [addUserOpen, setAddUserOpen] = useState(false);
@@ -128,6 +149,7 @@ export function SettingsPage() {
       const res = (await erpClient.updateSettings({
         profile: {
           businessName: profileForm.businessName,
+          proprietorName: profileForm.proprietorName.trim() || undefined,
           address: profileForm.address,
           mobile: profileForm.mobile,
           email: profileForm.email,
@@ -145,7 +167,24 @@ export function SettingsPage() {
           financialYear: profileForm.financialYear,
           gstInvoicePrefix: profileForm.gstInvoicePrefix,
           nonGstInvoicePrefix: profileForm.nonGstInvoicePrefix,
+          ownerNonGstPrefix: profileForm.ownerNonGstPrefix,
+          creditNotePrefix: profileForm.creditNotePrefix,
           purchasePrefix: profileForm.purchasePrefix,
+          seriesCounters: {
+            ...(state.settings.seriesCounters || {}),
+            [profileForm.financialYear || state.settings.financialYear]: {
+              ...(state.settings.seriesCounters?.[
+                profileForm.financialYear || state.settings.financialYear
+              ] || {}),
+              GST: Math.max(0, Number(profileForm.gstCounter || 0)),
+              NON_GST: Math.max(0, Number(profileForm.nonGstCounter || 0)),
+              OWNER_NON_GST: Math.max(0, Number(profileForm.ownerNonGstCounter || 0)),
+            },
+          },
+          nextGstInvoiceNumber: Math.max(1, Number(profileForm.gstCounter || 0) + 1),
+          nextNonGstInvoiceNumber: Math.max(1, Number(profileForm.nonGstCounter || 0) + 1),
+          nextOwnerNonGstInvoiceNumber: Math.max(1, Number(profileForm.ownerNonGstCounter || 0) + 1),
+          nextPurchaseNumber: state.settings.nextPurchaseNumber || 1,
         },
       })) as { state?: BusinessDatabaseState };
 
@@ -155,6 +194,31 @@ export function SettingsPage() {
       notify('error', (err as Error).message);
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleSaveOwnerSecurity = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (ownerNewPasscode.length < 6) {
+      notify('error', 'New owner passcode must be at least 6 characters.');
+      return;
+    }
+    if (ownerNewPasscode !== ownerConfirmPasscode) {
+      notify('error', 'Passcodes do not match.');
+      return;
+    }
+    setSavingOwnerSecurity(true);
+    try {
+      const res = await erpClient.configureOwnerSecurity(ownerCurrentPass, ownerNewPasscode);
+      if (res.state) setStateDirectly(res.state);
+      notify('success', 'Owner security authorization passcode updated.');
+      setOwnerCurrentPass('');
+      setOwnerNewPasscode('');
+      setOwnerConfirmPasscode('');
+    } catch (err) {
+      notify('error', (err as Error).message);
+    } finally {
+      setSavingOwnerSecurity(false);
     }
   };
 
@@ -359,7 +423,7 @@ export function SettingsPage() {
 
               <div className="pt-4 border-t border-[#E5E7EB] space-y-4">
                 <h3 className="font-display text-sm font-semibold text-[#171717]">
-                  Primary Branch &amp; Invoice Numbering (V1 Single Branch)
+                  Proprietor Details &amp; Configurable Invoice Series
                 </h3>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                   <div>
@@ -369,6 +433,27 @@ export function SettingsPage() {
                       value={profileForm.branchName}
                       onChange={(e) =>
                         setProfileForm({ ...profileForm, branchName: e.target.value })
+                      }
+                    />
+                  </div>
+                  <div>
+                    <Label htmlFor="set-propname">Proprietor / Owner Name (Owner Non-GST)</Label>
+                    <Input
+                      id="set-propname"
+                      value={profileForm.proprietorName}
+                      onChange={(e) =>
+                        setProfileForm({ ...profileForm, proprietorName: e.target.value })
+                      }
+                    />
+                  </div>
+                  <div>
+                    <Label htmlFor="set-cnpre">Credit Note Prefix</Label>
+                    <Input
+                      id="set-cnpre"
+                      className="font-mono"
+                      value={profileForm.creditNotePrefix}
+                      onChange={(e) =>
+                        setProfileForm({ ...profileForm, creditNotePrefix: e.target.value })
                       }
                     />
                   </div>
@@ -394,6 +479,56 @@ export function SettingsPage() {
                       }
                     />
                   </div>
+                  <div>
+                    <Label htmlFor="set-ownpre">Owner / Proprietor Non-GST Prefix</Label>
+                    <Input
+                      id="set-ownpre"
+                      className="font-mono"
+                      value={profileForm.ownerNonGstPrefix}
+                      onChange={(e) =>
+                        setProfileForm({ ...profileForm, ownerNonGstPrefix: e.target.value })
+                      }
+                    />
+                  </div>
+                  <div>
+                    <Label htmlFor="set-gstcnt">Last GST Invoice #</Label>
+                    <Input
+                      id="set-gstcnt"
+                      type="number"
+                      min="0"
+                      className="font-mono"
+                      value={profileForm.gstCounter}
+                      onChange={(e) =>
+                        setProfileForm({ ...profileForm, gstCounter: e.target.value })
+                      }
+                    />
+                  </div>
+                  <div>
+                    <Label htmlFor="set-ngcnt">Last Non-GST Invoice #</Label>
+                    <Input
+                      id="set-ngcnt"
+                      type="number"
+                      min="0"
+                      className="font-mono"
+                      value={profileForm.nonGstCounter}
+                      onChange={(e) =>
+                        setProfileForm({ ...profileForm, nonGstCounter: e.target.value })
+                      }
+                    />
+                  </div>
+                  <div>
+                    <Label htmlFor="set-owncnt">Last Owner Non-GST #</Label>
+                    <Input
+                      id="set-owncnt"
+                      type="number"
+                      min="0"
+                      className="font-mono"
+                      value={profileForm.ownerNonGstCounter}
+                      onChange={(e) =>
+                        setProfileForm({ ...profileForm, ownerNonGstCounter: e.target.value })
+                      }
+                    />
+                  </div>
                 </div>
               </div>
 
@@ -403,33 +538,100 @@ export function SettingsPage() {
             </form>
           </Card>
 
-          {/* Firebase RTDB Connection & Workspace Controls */}
-          <Card className="lg:col-span-4 p-6 space-y-5">
-            <div className="flex items-center gap-2">
-              <ShieldCheck className="h-4 w-4 text-[#16A34A]" />
-              <h3 className="font-display text-sm font-semibold text-[#171717]">
-                Firebase Realtime Database
-              </h3>
-            </div>
-            <div className="space-y-1.5 text-xs text-[#525252]">
-              <p>
-                Project ID:{' '}
-                <span className="font-mono text-[#171717]">{firebaseConfig.projectId}</span>
-              </p>
-              <p className="break-all">
-                RTDB URL:{' '}
-                <span className="font-mono text-[#171717]">{firebaseConfig.databaseURL}</span>
-              </p>
-              <p>
-                Active Connection:{' '}
-                <span className="font-semibold text-[#16A34A]">
-                  {getSessionMode() === 'firebase'
-                    ? 'Live Firebase Auth + RTDB'
-                    : 'Connected to Firebase & Server'}
+          {/* Firebase RTDB Connection & Owner Security Controls */}
+          <div className="lg:col-span-4 space-y-5">
+            <Card className="p-6 space-y-4">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="h-4 w-4 text-[#16A34A]" />
+                <h3 className="font-display text-sm font-semibold text-[#171717]">
+                  Firebase Realtime Database
+                </h3>
+              </div>
+              <div className="space-y-1.5 text-xs text-[#525252]">
+                <p>
+                  Project ID:{' '}
+                  <span className="font-mono text-[#171717]">{firebaseConfig.projectId}</span>
+                </p>
+                <p className="break-all">
+                  RTDB URL:{' '}
+                  <span className="font-mono text-[#171717]">{firebaseConfig.databaseURL}</span>
+                </p>
+                <p>
+                  Active Connection:{' '}
+                  <span className="font-semibold text-[#16A34A]">
+                    {getSessionMode() === 'firebase'
+                      ? 'Live Firebase Auth + RTDB'
+                      : 'Connected to Firebase & Server'}
+                  </span>
+                </p>
+              </div>
+            </Card>
+
+            <Card className="p-6 space-y-4">
+              <div>
+                <h3 className="font-display text-sm font-semibold text-[#171717]">
+                  Owner Security Authorization
+                </h3>
+                <p className="text-xs text-[#737373] mt-1">
+                  Required before Stock Removal or Owner Withdrawal. Verified server-side via
+                  Firebase Auth or salted hash — never stored in plain text in RTDB.
+                </p>
+              </div>
+
+              <div className="text-xs">
+                <span className="text-[#737373]">Passcode Status: </span>
+                <span
+                  className={`font-semibold ${
+                    state.settings.ownerAuthConfigured ? 'text-[#16A34A]' : 'text-[#D97706]'
+                  }`}
+                >
+                  {state.settings.ownerAuthConfigured
+                    ? 'Configured (Dedicated Hash + Login Password)'
+                    : 'Using Owner Login Password'}
                 </span>
-              </p>
-            </div>
-          </Card>
+              </div>
+
+              {isOwner && (
+                <form onSubmit={handleSaveOwnerSecurity} className="space-y-3">
+                  <div>
+                    <Label htmlFor="own-cur-pass">Current Owner Login Password *</Label>
+                    <Input
+                      id="own-cur-pass"
+                      type="password"
+                      required
+                      value={ownerCurrentPass}
+                      onChange={(e) => setOwnerCurrentPass(e.target.value)}
+                    />
+                  </div>
+                  <div>
+                    <Label htmlFor="own-new-pass">New Owner Security Passcode *</Label>
+                    <Input
+                      id="own-new-pass"
+                      type="password"
+                      required
+                      minLength={6}
+                      value={ownerNewPasscode}
+                      onChange={(e) => setOwnerNewPasscode(e.target.value)}
+                    />
+                  </div>
+                  <div>
+                    <Label htmlFor="own-conf-pass">Confirm Passcode *</Label>
+                    <Input
+                      id="own-conf-pass"
+                      type="password"
+                      required
+                      minLength={6}
+                      value={ownerConfirmPasscode}
+                      onChange={(e) => setOwnerConfirmPasscode(e.target.value)}
+                    />
+                  </div>
+                  <Button type="submit" variant="secondary" disabled={savingOwnerSecurity}>
+                    {savingOwnerSecurity ? 'Updating...' : 'Update Owner Passcode'}
+                  </Button>
+                </form>
+              )}
+            </Card>
+          </div>
         </div>
       )}
 

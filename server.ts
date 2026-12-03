@@ -13,17 +13,25 @@ import {
   addVehicleRecord,
   adjustSparePartDamage,
   appendAuditLog,
+  ensureInventoryCollections,
+  removeStockWithAuthorization,
 } from './src/services/inventory/engine';
 import {
   addCashAndBankBalances,
+  attachOrReplacePurchasePdf,
+  createCreditNote,
   createParty,
+  dispatchStockToDealer,
+  getNextInvoiceNumberPreview,
   importOpeningBalances,
   processPurchase,
   processSaleInvoice,
   recordMoneyTransaction,
+  returnDealerStock,
   returnPurchase,
   reverseSaleInvoice,
   submitDailyClosing,
+  updatePartyKycOrDetails,
 } from './src/services/billing/engine';
 import {
   applySubscriptionPayment,
@@ -77,6 +85,8 @@ const activeSessions = new Map<
 >();
 
 const STATE_FILE_PATH = path.resolve(process.cwd(), 'data', 'local-state.json');
+const PDF_DIR_PATH = path.resolve(process.cwd(), 'data', 'purchase-pdfs');
+let ownerSecurityCredential: { salt: string; hash: string } | null = null;
 
 function saveLocalState(): void {
   try {
@@ -85,7 +95,11 @@ function saveLocalState(): void {
       fs.mkdirSync(dir, { recursive: true });
     }
     const credsObj = Object.fromEntries(credentialsByEmail.entries());
-    const payload = JSON.stringify({ state: dbState, credentials: credsObj }, null, 2);
+    const payload = JSON.stringify(
+      { state: dbState, credentials: credsObj, ownerSecurityCredential },
+      null,
+      2
+    );
     fs.writeFileSync(STATE_FILE_PATH, payload, 'utf-8');
   } catch (err) {
     console.error('Error saving local state to disk:', err);
@@ -99,11 +113,16 @@ function loadLocalState(): void {
       const parsed = JSON.parse(raw);
       if (parsed.state && typeof parsed.state === 'object') {
         dbState = parsed.state;
+        ensureInventoryCollections(dbState);
       }
       if (parsed.credentials && typeof parsed.credentials === 'object') {
         for (const [email, cred] of Object.entries(parsed.credentials)) {
           credentialsByEmail.set(email.toLowerCase(), cred as StoredCredential);
         }
+      }
+      if (parsed.ownerSecurityCredential?.salt && parsed.ownerSecurityCredential?.hash) {
+        ownerSecurityCredential = parsed.ownerSecurityCredential;
+        dbState.settings.ownerAuthConfigured = true;
       }
     }
   } catch (err) {
@@ -182,13 +201,76 @@ function sanitizeStateForUser(
   state: BusinessDatabaseState,
   viewer?: UserAccount
 ): BusinessDatabaseState {
-  if (viewer?.isPlatformAdmin) return state;
+  const canViewKyc = Boolean(
+    viewer && (viewer.role === 'owner' || viewer.role === 'manager' || viewer.isPlatformAdmin)
+  );
+  if (viewer?.isPlatformAdmin && canViewKyc) return state;
   const safeUsers: Record<string, UserAccount> = {};
   for (const [k, u] of Object.entries(state.users || {})) {
     const { issuedPassword: _hidden, ...rest } = u;
     safeUsers[k] = rest;
   }
-  return { ...state, users: safeUsers };
+  return {
+    ...state,
+    users: safeUsers,
+    customerKyc: canViewKyc ? state.customerKyc || {} : {},
+  };
+}
+
+async function verifyOwnerSecret(
+  ownerSecret: string,
+  ownerEmailHint?: string
+): Promise<{ ok: boolean; ownerUid?: string; ownerEmail?: string }> {
+  const secret = String(ownerSecret || '').trim();
+  if (!secret) return { ok: false };
+
+  const ownerUsers = Object.values(dbState.users).filter(
+    (u) => u.status === 'active' && (u.role === 'owner' || u.isPlatformAdmin)
+  );
+  const candidateEmails = ownerEmailHint
+    ? [ownerEmailHint.trim().toLowerCase(), ...ownerUsers.map((u) => u.email.toLowerCase())]
+    : ownerUsers.map((u) => u.email.toLowerCase());
+
+  if (ownerSecurityCredential) {
+    if (verifyPassword(secret, ownerSecurityCredential.salt, ownerSecurityCredential.hash)) {
+      const primaryOwner = ownerUsers[0];
+      return {
+        ok: true,
+        ownerUid: primaryOwner?.uid || 'usr_owner_01',
+        ownerEmail: primaryOwner?.email || ADMIN_EMAIL,
+      };
+    }
+  }
+
+  for (const em of [...new Set(candidateEmails)]) {
+    const cred = credentialsByEmail.get(em);
+    if (cred && verifyPassword(secret, cred.salt, cred.hash)) {
+      return { ok: true, ownerUid: cred.uid, ownerEmail: em };
+    }
+  }
+
+  if (FIREBASE_API_KEY) {
+    for (const em of [...new Set(candidateEmails)].slice(0, 3)) {
+      try {
+        const resp = await fetch(
+          `https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${encodeURIComponent(FIREBASE_API_KEY)}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ email: em, password: secret, returnSecureToken: false }),
+          }
+        );
+        if (resp.ok) {
+          const matchedUser = ownerUsers.find((u) => u.email.toLowerCase() === em);
+          return { ok: true, ownerUid: matchedUser?.uid || 'fb_owner', ownerEmail: em };
+        }
+      } catch {
+        // Ignore network error in offline tests
+      }
+    }
+  }
+
+  return { ok: false };
 }
 
 function revokeAllSessionsForUid(uid: string): number {
@@ -398,7 +480,7 @@ function parseDeviceLabel(req: Request): string {
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '2mb' }));
+  app.use(express.json({ limit: '20mb' }));
 
   // Health check
   app.get('/api/health', (_req, res) => {
@@ -500,40 +582,49 @@ async function startServer() {
           colour: String(req.body?.colour || ''),
           chassisNumber: String(req.body?.chassisNumber || ''),
           motorNumber: String(req.body?.motorNumber || ''),
+          controllerNumber: String(req.body?.controllerNumber || ''),
           batterySerialNumber: String(req.body?.batterySerialNumber || ''),
+          chargerSerialNumber: String(req.body?.chargerSerialNumber || ''),
           purchaseCost: Number(req.body?.purchaseCost || 0),
           additionalLandedCost: Number(req.body?.additionalLandedCost || 0),
           sellingPrice: Number(req.body?.sellingPrice || 0),
           hsnCode: String(req.body?.hsnCode || '87116010'),
           gstRate: Number(req.body?.gstRate ?? 5),
+          gstInclusive: Boolean(req.body?.gstInclusive),
           supplierId: supplier ? supplier.id : 'opening',
           supplierName: supplier ? supplier.name : String(req.body?.supplierName || 'Direct Intake'),
           purchaseDate: String(req.body?.purchaseDate || ''),
           warrantyMonths: Number(req.body?.warrantyMonths ?? 36),
+          status: req.body?.status,
           paymentMode: req.body?.paymentMode as never,
           isOpeningStock: Boolean(req.body?.isOpeningStock ?? true),
         });
       });
-      res.status(201).json({ vehicle: result, state: dbState });
+      res.status(201).json({ vehicle: result, state: sanitizeStateForUser(dbState, req.user) });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
   });
 
-  // Spare Parts
+  // Spare Parts / Batteries / Chargers / Others
   app.post('/api/spare-parts', requireAuth, requirePermission('stock'), async (req: AuthedRequest, res) => {
     try {
       const result = await withBusinessLock(() => {
         const supplier = dbState.parties[String(req.body?.supplierId || '')];
         return addSparePartRecord(dbState, req.user!, {
           branchId: req.user!.branchId || DEFAULT_BRANCH_ID,
+          productCategory: req.body?.productCategory,
           name: String(req.body?.name || ''),
           sku: String(req.body?.sku || ''),
           barcode: req.body?.barcode ? String(req.body.barcode) : undefined,
           category: String(req.body?.category || 'General'),
           brand: String(req.body?.brand || 'OEM'),
+          model: req.body?.model ? String(req.body.model) : undefined,
+          serialNumber: req.body?.serialNumber ? String(req.body.serialNumber) : undefined,
+          description: req.body?.description ? String(req.body.description) : undefined,
           hsnCode: String(req.body?.hsnCode || '87141090'),
           gstRate: Number(req.body?.gstRate ?? 18),
+          gstInclusive: Boolean(req.body?.gstInclusive),
           unit: req.body?.unit || 'Piece',
           boxQuantity: req.body?.boxQuantity ? Number(req.body.boxQuantity) : undefined,
           purchasePrice: Number(req.body?.purchasePrice || 0),
@@ -545,7 +636,38 @@ async function startServer() {
           isOpeningStock: Boolean(req.body?.isOpeningStock ?? true),
         });
       });
-      res.status(201).json({ sparePart: result, state: dbState });
+      res.status(201).json({ sparePart: result, state: sanitizeStateForUser(dbState, req.user) });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  // Owner-Authorized Stock Removal (never permanently deletes records)
+  app.post('/api/stock/remove', requireAuth, requirePermission('stock'), async (req: AuthedRequest, res) => {
+    try {
+      const ownerSecret = String(req.body?.ownerPassword || '');
+      const verification = await verifyOwnerSecret(ownerSecret, req.body?.ownerEmail || req.user?.email);
+      if (!verification.ok) {
+        res.status(403).json({ error: 'Owner authorization failed. Invalid owner password or security passcode.' });
+        return;
+      }
+      const adjustment = await withBusinessLock(() =>
+        removeStockWithAuthorization(dbState, req.user!, {
+          operationId: String(req.body?.operationId || generateId('op_rem')),
+          branchId: req.user!.branchId || DEFAULT_BRANCH_ID,
+          itemType: req.body?.itemType === 'vehicle' ? 'vehicle' : 'spare_part',
+          itemId: String(req.body?.itemId || ''),
+          lotId: req.body?.lotId ? String(req.body.lotId) : undefined,
+          quantity: Number(req.body?.quantity || 1),
+          reason: req.body?.reason,
+          description: String(req.body?.description || ''),
+          date: String(req.body?.date || todayISO()),
+          ownerAuthorized: true,
+          authorizedByUid: verification.ownerUid,
+          authorizedByEmail: verification.ownerEmail,
+        })
+      );
+      res.status(201).json({ adjustment, state: sanitizeStateForUser(dbState, req.user) });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
@@ -573,7 +695,7 @@ async function startServer() {
     }
   );
 
-  // Parties
+  // Parties & Restricted KYC
   app.post('/api/parties', requireAuth, requirePermission('parties'), async (req: AuthedRequest, res) => {
     try {
       const party = await withBusinessLock(() =>
@@ -584,28 +706,134 @@ async function startServer() {
           mobile: String(req.body?.mobile || ''),
           address: String(req.body?.address || ''),
           gstin: req.body?.gstin ? String(req.body.gstin) : undefined,
+          aadhaarNumber: req.body?.aadhaarNumber ? String(req.body.aadhaarNumber) : undefined,
+          panNumber: req.body?.panNumber ? String(req.body.panNumber) : undefined,
           state: req.body?.state ? String(req.body.state) : undefined,
           stateCode: req.body?.stateCode ? String(req.body.stateCode) : undefined,
           openingBalance: Number(req.body?.openingBalance || 0),
           notes: req.body?.notes ? String(req.body.notes) : undefined,
         })
       );
-      res.status(201).json({ party, state: dbState });
+      res.status(201).json({ party, state: sanitizeStateForUser(dbState, req.user) });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
   });
 
-  // Purchases
+  app.get('/api/parties/:id/kyc', requireAuth, async (req: AuthedRequest, res) => {
+    const canView = Boolean(
+      req.user && (req.user.role === 'owner' || req.user.role === 'manager' || req.user.isPlatformAdmin)
+    );
+    if (!canView) {
+      res.status(403).json({ error: 'Restricted: Only Owner or Manager may inspect full Aadhaar/PAN details.' });
+      return;
+    }
+    const kyc = dbState.customerKyc?.[String(req.params.id)] || null;
+    res.json({ kyc });
+  });
+
+  app.patch('/api/parties/:id', requireAuth, requirePermission('parties'), async (req: AuthedRequest, res) => {
+    try {
+      const party = await withBusinessLock(() =>
+        updatePartyKycOrDetails(dbState, req.user!, String(req.params.id), {
+          name: req.body?.name,
+          mobile: req.body?.mobile,
+          address: req.body?.address,
+          gstin: req.body?.gstin,
+          aadhaarNumber: req.body?.aadhaarNumber,
+          panNumber: req.body?.panNumber,
+        })
+      );
+      res.json({ party, state: sanitizeStateForUser(dbState, req.user) });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  // Purchases & Purchase PDF Attachments
+  app.post('/api/purchases/upload-pdf', requireAuth, requirePermission('purchases'), (req: AuthedRequest, res) => {
+    try {
+      const fileName = String(req.body?.fileName || 'purchase-bill.pdf').replace(/[^a-zA-Z0-9._-]/g, '_');
+      const base64Data = String(req.body?.base64Data || '');
+      const cleanBase64 = base64Data.includes(',') ? base64Data.split(',')[1] : base64Data;
+      if (!cleanBase64) {
+        res.status(400).json({ error: 'PDF file content is required.' });
+        return;
+      }
+      const buffer = Buffer.from(cleanBase64, 'base64');
+      if (buffer.length > 15 * 1024 * 1024) {
+        res.status(400).json({ error: 'PDF exceeds 15 MB limit.' });
+        return;
+      }
+      if (!fs.existsSync(PDF_DIR_PATH)) {
+        fs.mkdirSync(PDF_DIR_PATH, { recursive: true });
+      }
+      const fileId = `${Date.now()}_${generateId('pdf')}_${fileName}`;
+      const diskPath = path.join(PDF_DIR_PATH, fileId);
+      fs.writeFileSync(diskPath, buffer);
+      res.status(201).json({
+        fileName,
+        contentType: 'application/pdf',
+        sizeBytes: buffer.length,
+        storagePath: `local/purchases/${fileId}`,
+        downloadUrl: `/api/purchases/pdf/${encodeURIComponent(fileId)}`,
+        uploadedAt: Date.now(),
+        uploadedBy: req.user!.email,
+      });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/purchases/pdf/:fileId', requireAuth, requirePermission('purchases'), (req: AuthedRequest, res) => {
+    const safeId = path.basename(String(req.params.fileId || ''));
+    const diskPath = path.join(PDF_DIR_PATH, safeId);
+    if (!fs.existsSync(diskPath)) {
+      res.status(404).json({ error: 'Purchase PDF not found.' });
+      return;
+    }
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader(
+      'Content-Disposition',
+      req.query.download === '1' ? `attachment; filename="${safeId}"` : `inline; filename="${safeId}"`
+    );
+    fs.createReadStream(diskPath).pipe(res);
+  });
+
+  app.post('/api/purchases/:id/attachment', requireAuth, requirePermission('purchases'), async (req: AuthedRequest, res) => {
+    try {
+      const purchase = await withBusinessLock(() =>
+        attachOrReplacePurchasePdf(dbState, req.user!, String(req.params.id), {
+          fileName: String(req.body?.fileName || 'purchase-bill.pdf'),
+          contentType: 'application/pdf',
+          sizeBytes: Number(req.body?.sizeBytes || 0),
+          storagePath: String(req.body?.storagePath || ''),
+          downloadUrl: String(req.body?.downloadUrl || ''),
+          uploadedAt: Number(req.body?.uploadedAt || Date.now()),
+          uploadedBy: String(req.body?.uploadedBy || req.user!.email),
+        })
+      );
+      res.json({ purchase, state: sanitizeStateForUser(dbState, req.user) });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
   app.post('/api/purchases', requireAuth, requirePermission('purchases'), async (req: AuthedRequest, res) => {
     try {
       const out = await withBusinessLock(() =>
         processPurchase(dbState, req.user!, {
           operationId: String(req.body?.operationId || generateId('op_pur')),
           branchId: req.user!.branchId || DEFAULT_BRANCH_ID,
+          purchaseCategory: req.body?.purchaseCategory,
           supplierId: String(req.body?.supplierId || ''),
           purchaseDate: String(req.body?.purchaseDate || ''),
           invoiceRef: req.body?.invoiceRef ? String(req.body.invoiceRef) : undefined,
+          attachment: req.body?.attachment || undefined,
+          sparesCombinedAmount: Number(req.body?.sparesCombinedAmount || 0),
+          sparesGstInclusive: Boolean(req.body?.sparesGstInclusive),
+          sparesGstRate: req.body?.sparesGstRate !== undefined ? Number(req.body.sparesGstRate) : undefined,
+          sparesParticulars: Array.isArray(req.body?.sparesParticulars) ? req.body.sparesParticulars : undefined,
           transportCharges: Number(req.body?.transportCharges || 0),
           otherCharges: Number(req.body?.otherCharges || 0),
           paymentMethod: req.body?.paymentMethod || 'Credit',
@@ -616,7 +844,7 @@ async function startServer() {
           items: Array.isArray(req.body?.items) ? req.body.items : [],
         })
       );
-      res.status(201).json({ ...out, state: dbState });
+      res.status(201).json({ ...out, state: sanitizeStateForUser(dbState, req.user) });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
@@ -642,7 +870,12 @@ async function startServer() {
     }
   );
 
-  // Sales & Invoicing
+  // Sales, Invoice Numbering, Credit Notes & Dealer Stock
+  app.get('/api/sales/next-number', requireAuth, requirePermission('billing'), (req: AuthedRequest, res) => {
+    const series = (req.query.series as 'GST' | 'NON_GST' | 'OWNER_NON_GST') || 'GST';
+    res.json({ invoiceNumber: getNextInvoiceNumberPreview(dbState, series) });
+  });
+
   app.post('/api/sales', requireAuth, requirePermission('billing'), async (req: AuthedRequest, res) => {
     try {
       const out = await withBusinessLock(() =>
@@ -651,16 +884,94 @@ async function startServer() {
           branchId: req.user!.branchId || DEFAULT_BRANCH_ID,
           customerId: String(req.body?.customerId || ''),
           invoiceType: req.body?.invoiceType === 'NON_GST' ? 'NON_GST' : 'GST',
+          invoiceSeries: req.body?.invoiceSeries,
+          transactionType: req.body?.transactionType || 'REGULAR',
+          customInvoiceNumber: req.body?.customInvoiceNumber ? String(req.body.customInvoiceNumber) : undefined,
           invoiceDate: String(req.body?.invoiceDate || ''),
           paymentMethod: req.body?.paymentMethod || 'Cash',
           paidCashAmount: Number(req.body?.paidCashAmount || 0),
           paidBankAmount: Number(req.body?.paidBankAmount || 0),
+          dealerCommission: Number(req.body?.dealerCommission || 0),
           status: req.body?.status === 'Draft' ? 'Draft' : 'Finalized',
+          additionalParticulars: Array.isArray(req.body?.additionalParticulars) ? req.body.additionalParticulars : undefined,
+          sparesCombinedAmount: Number(req.body?.sparesCombinedAmount || 0),
+          sparesGstInclusive: Boolean(req.body?.sparesGstInclusive),
+          sparesGstRate: req.body?.sparesGstRate !== undefined ? Number(req.body.sparesGstRate) : undefined,
+          sparesParticulars: Array.isArray(req.body?.sparesParticulars) ? req.body.sparesParticulars : undefined,
+          customerUpdates: req.body?.customerUpdates || undefined,
           notes: req.body?.notes ? String(req.body.notes) : undefined,
           items: Array.isArray(req.body?.items) ? req.body.items : [],
         })
       );
-      res.status(201).json({ ...out, state: dbState });
+      res.status(201).json({ ...out, state: sanitizeStateForUser(dbState, req.user) });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/credit-notes', requireAuth, requirePermission('billing'), async (req: AuthedRequest, res) => {
+    try {
+      const out = await withBusinessLock(() =>
+        createCreditNote(dbState, req.user!, {
+          operationId: String(req.body?.operationId || generateId('op_cn')),
+          branchId: req.user!.branchId || DEFAULT_BRANCH_ID,
+          customerId: String(req.body?.customerId || ''),
+          originalInvoiceId: req.body?.originalInvoiceId ? String(req.body.originalInvoiceId) : undefined,
+          date: String(req.body?.date || todayISO()),
+          type: req.body?.type || 'Partial',
+          reason: String(req.body?.reason || ''),
+          amount: Number(req.body?.amount || 0),
+          gstRate: req.body?.gstRate !== undefined ? Number(req.body.gstRate) : undefined,
+          includesPhysicalReturn: Boolean(req.body?.includesPhysicalReturn),
+          returnedVehicleIds: Array.isArray(req.body?.returnedVehicleIds) ? req.body.returnedVehicleIds : undefined,
+          returnedSpareItems: Array.isArray(req.body?.returnedSpareItems) ? req.body.returnedSpareItems : undefined,
+          refundMode: req.body?.refundMode || 'None',
+          refundAmount: req.body?.refundAmount !== undefined ? Number(req.body.refundAmount) : undefined,
+        })
+      );
+      res.status(201).json({ ...out, state: sanitizeStateForUser(dbState, req.user) });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/dealer/dispatch', requireAuth, requirePermission('stock'), async (req: AuthedRequest, res) => {
+    try {
+      const out = await withBusinessLock(() =>
+        dispatchStockToDealer(dbState, req.user!, {
+          operationId: String(req.body?.operationId || generateId('op_dlr')),
+          branchId: req.user!.branchId || DEFAULT_BRANCH_ID,
+          dealerId: String(req.body?.dealerId || ''),
+          itemType: req.body?.itemType === 'vehicle' ? 'vehicle' : 'spare_part',
+          itemId: String(req.body?.itemId || ''),
+          lotId: req.body?.lotId ? String(req.body.lotId) : undefined,
+          quantity: Number(req.body?.quantity || 1),
+          dispatchDate: String(req.body?.dispatchDate || todayISO()),
+          agreedPrice: Number(req.body?.agreedPrice || 0),
+          commissionAmount: Number(req.body?.commissionAmount || 0),
+          advanceReceived: Number(req.body?.advanceReceived || 0),
+          advanceMode: req.body?.advanceMode || 'Cash',
+          terms: req.body?.terms ? String(req.body.terms) : undefined,
+        })
+      );
+      res.status(201).json({ ...out, state: sanitizeStateForUser(dbState, req.user) });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/dealer/:assignmentId/return', requireAuth, requirePermission('stock'), async (req: AuthedRequest, res) => {
+    try {
+      const assignment = await withBusinessLock(() =>
+        returnDealerStock(dbState, req.user!, {
+          operationId: String(req.body?.operationId || generateId('op_dret')),
+          assignmentId: String(req.params.assignmentId),
+          returnQuantity: req.body?.returnQuantity !== undefined ? Number(req.body.returnQuantity) : undefined,
+          returnDate: req.body?.returnDate ? String(req.body.returnDate) : undefined,
+          reason: req.body?.reason ? String(req.body.reason) : undefined,
+        })
+      );
+      res.json({ assignment, state: sanitizeStateForUser(dbState, req.user) });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
@@ -687,23 +998,74 @@ async function startServer() {
     }
   );
 
-  // Money Management
+  // Money Management (Expenses + Owner-Authorized Withdrawals)
   app.post('/api/money', requireAuth, requirePermission('money'), async (req: AuthedRequest, res) => {
     try {
+      const category = req.body?.category;
+      let ownerAuthorized = false;
+      if (category === 'Owner Withdrawal') {
+        const verification = await verifyOwnerSecret(
+          String(req.body?.ownerPassword || ''),
+          req.body?.ownerEmail || req.user?.email
+        );
+        if (!verification.ok) {
+          res.status(403).json({
+            error: 'Owner authentication failed. Enter valid owner password or Owner Security passcode.',
+          });
+          return;
+        }
+        ownerAuthorized = true;
+      }
+
       const out = await withBusinessLock(() =>
         recordMoneyTransaction(dbState, req.user!, {
           operationId: String(req.body?.operationId || generateId('op_mon')),
           branchId: req.user!.branchId || DEFAULT_BRANCH_ID,
           date: String(req.body?.date || ''),
-          category: req.body?.category,
+          category,
           mode: req.body?.mode || 'Cash',
           amount: Number(req.body?.amount || 0),
           partyId: req.body?.partyId ? String(req.body.partyId) : undefined,
           expenseAccountCode: req.body?.expenseAccountCode || undefined,
+          expenseCategory: req.body?.expenseCategory || undefined,
+          reason: req.body?.reason ? String(req.body.reason) : undefined,
+          authorizedByOwner: ownerAuthorized,
           description: String(req.body?.description || ''),
         })
       );
-      res.status(201).json({ ...out, state: dbState });
+      res.status(201).json({ ...out, state: sanitizeStateForUser(dbState, req.user) });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  // Owner Security Credential Configuration (Hashed with scrypt, never plain-text in RTDB)
+  app.post('/api/settings/owner-security', requireAuth, requireOwner, async (req: AuthedRequest, res) => {
+    try {
+      const currentSecret = String(req.body?.currentPassword || '');
+      const newPasscode = String(req.body?.newPasscode || '').trim();
+      if (newPasscode.length < 4) {
+        res.status(400).json({ error: 'New owner authorization passcode must be at least 4 characters.' });
+        return;
+      }
+      const check = await verifyOwnerSecret(currentSecret, req.user?.email);
+      if (!check.ok) {
+        res.status(403).json({ error: 'Current owner password / authorization credential is incorrect.' });
+        return;
+      }
+      await withBusinessLock(() => {
+        ownerSecurityCredential = hashPassword(newPasscode);
+        dbState.settings.ownerAuthConfigured = true;
+        dbState.settings.updatedAt = Date.now();
+        appendAuditLog(dbState, req.user!, {
+          action: 'OWNER_SECURITY_UPDATED',
+          entityType: 'settings',
+          entityId: dbState.profile.id,
+          summary: 'Owner updated protected authorization credential (stored scrypt-hashed on server)',
+          branchId: DEFAULT_BRANCH_ID,
+        });
+      });
+      res.json({ configured: true, state: sanitizeStateForUser(dbState, req.user) });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
@@ -783,6 +1145,10 @@ async function startServer() {
           dbState.profile = {
             ...dbState.profile,
             businessName: String(req.body.profile.businessName || dbState.profile.businessName),
+            proprietorName:
+              req.body.profile.proprietorName !== undefined
+                ? String(req.body.profile.proprietorName)
+                : dbState.profile.proprietorName,
             address: String(req.body.profile.address || dbState.profile.address),
             mobile: String(req.body.profile.mobile || dbState.profile.mobile),
             email: String(req.body.profile.email || dbState.profile.email),
@@ -816,7 +1182,13 @@ async function startServer() {
             nonGstInvoicePrefix: String(
               req.body.settings.nonGstInvoicePrefix || dbState.settings.nonGstInvoicePrefix
             ),
+            ownerNonGstPrefix: String(
+              req.body.settings.ownerNonGstPrefix || dbState.settings.ownerNonGstPrefix || 'OWN/2026-27/'
+            ),
             purchasePrefix: String(req.body.settings.purchasePrefix || dbState.settings.purchasePrefix),
+            creditNotePrefix: String(
+              req.body.settings.creditNotePrefix || dbState.settings.creditNotePrefix || 'CN/2026-27/'
+            ),
             defaultVehicleGstRate: Number(
               req.body.settings.defaultVehicleGstRate ?? dbState.settings.defaultVehicleGstRate
             ),
