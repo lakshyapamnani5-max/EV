@@ -18,16 +18,22 @@ test('Firebase Realtime Database security rules deny root access and enforce Clo
   const serverOnlyPaths = [
     'vehicles',
     'spareParts',
+    'stockLots',
     'stockMovements',
+    'stockAdjustments',
     'parties',
+    'customerKyc',
     'partyLedgers',
     'purchases',
     'sales',
+    'creditNotes',
+    'dealerAssignments',
     'payments',
     'journalEntries',
     'dailyClosings',
     'auditLogs',
     'indexes',
+    'ownerSecurity',
   ];
   for (const key of serverOnlyPaths) {
     assert.equal(
@@ -36,6 +42,22 @@ test('Firebase Realtime Database security rules deny root access and enforce Clo
       `RTDB path ${key} must forbid direct client writes (.write: false)`
     );
   }
+
+  // Strictly block client reads on hashed ownerSecurity and restrict customerKyc to owner/manager
+  assert.equal(biz.ownerSecurity['.read'], false);
+  const kycReadRule = String(biz.customerKyc['.read']);
+  assert.ok(
+    kycReadRule.includes("'owner'") &&
+      kycReadRule.includes("'manager'") &&
+      !kycReadRule.includes("'cashier'"),
+    'customerKyc must only be readable by active owner or manager'
+  );
+
+  // Verify Storage Rules enforce PDF < 15MB and deny unauthenticated / wildcard paths
+  const storageRules = fs.readFileSync(path.resolve(process.cwd(), 'storage.rules'), 'utf-8');
+  assert.ok(storageRules.includes('application/pdf'));
+  assert.ok(storageRules.includes('request.auth != null'));
+  assert.ok(storageRules.includes('allow read, write: if false'));
 
   // Prevent normal users from promoting themselves to owner
   const userWriteRule = String(biz.users['$uid']['.write']);

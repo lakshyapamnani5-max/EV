@@ -169,9 +169,10 @@ export function BillingPage() {
     };
   }, [
     effectiveSeries,
-    state?.counters.gstInvoiceSeq,
-    state?.counters.nonGstInvoiceSeq,
-    state?.counters.ownerNonGstInvoiceSeq,
+    state?.settings.nextGstInvoiceNumber,
+    state?.settings.nextNonGstInvoiceNumber,
+    state?.settings.nextOwnerNonGstInvoiceNumber,
+    state?.settings.seriesCounters,
   ]);
 
   const partiesForMode = useMemo(() => {
@@ -249,7 +250,7 @@ export function BillingPage() {
     if (!state) return {};
     const map: Record<string, Array<(typeof state.stockLots)[string]>> = {};
     for (const lot of Object.values(state.stockLots || {})) {
-      if (lot.remainingQty > 0) {
+      if (lot.availableQty > 0) {
         if (!map[lot.itemId]) map[lot.itemId] = [];
         map[lot.itemId].push(lot);
       }
@@ -447,7 +448,7 @@ export function BillingPage() {
       return;
     }
 
-    const stockLimit = maxQty ?? (chosenLot ? chosenLot.remainingQty : p.availableQty);
+    const stockLimit = maxQty ?? (chosenLot ? chosenLot.availableQty : p.availableQty);
 
     setCart((prev) => [
       ...prev,
@@ -460,7 +461,9 @@ export function BillingPage() {
         dealerAssignmentId,
         name: p.name,
         subLabel: `${p.sku}${
-          chosenLot ? ` · Lot ${chosenLot.lotNumber} (${chosenLot.gstRate}% GST)` : ''
+          chosenLot
+            ? ` · Lot ${chosenLot.purchaseNumber || chosenLot.id.slice(-6)} (${chosenLot.gstRate}% GST)`
+            : ''
         }`,
         availableStock: stockLimit,
         quantity: 1,
@@ -855,10 +858,12 @@ export function BillingPage() {
                         setNonGstSubSeries(e.target.value as 'NON_GST' | 'OWNER_NON_GST')
                       }
                     >
-                      <option value="NON_GST">Dealership Non-GST ({state.profile.nonGstPrefix})</option>
+                      <option value="NON_GST">
+                        Dealership Non-GST ({state.settings.nonGstInvoicePrefix})
+                      </option>
                       <option value="OWNER_NON_GST">
                         Proprietor / {state.profile.proprietorName || 'Owner'} (
-                        {state.profile.ownerNonGstPrefix || 'OWN/'})
+                        {state.settings.ownerNonGstPrefix || 'OWN/'})
                       </option>
                     </Select>
                   </div>
@@ -1118,7 +1123,8 @@ export function BillingPage() {
                                 >
                                   {lots.map((l) => (
                                     <option key={l.id} value={l.id}>
-                                      {l.lotNumber} · Qty {l.remainingQty} · {l.gstRate}% GST
+                                      {l.purchaseNumber || l.id.slice(-6)} · Qty {l.availableQty} ·{' '}
+                                      {l.gstRate}% GST
                                     </option>
                                   ))}
                                 </Select>
@@ -1140,7 +1146,13 @@ export function BillingPage() {
                 </p>
               ) : (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-64 overflow-y-auto pr-1">
-                  {dealerHeldAssignments.map((a) => (
+                  {dealerHeldAssignments.map((a) => {
+                    const resolvedGst =
+                      (a.lotId ? state.stockLots?.[a.lotId]?.gstRate : undefined) ??
+                      state.vehicles[a.itemId]?.gstRate ??
+                      state.spareParts[a.itemId]?.gstRate ??
+                      5;
+                    return (
                     <button
                       key={a.id}
                       type="button"
@@ -1164,14 +1176,15 @@ export function BillingPage() {
                           {a.itemName}
                         </p>
                         <p className="text-xs font-mono text-[#737373] truncate">
-                          {a.skuOrChassis} · Held: {a.remainingQuantity} · {a.gstRate}% GST
+                          {a.skuOrChassis} · Held: {a.remainingQuantity} · {resolvedGst}% GST
                         </p>
                       </div>
                       <span className="text-sm font-semibold num-cell text-[#C2410C] shrink-0">
                         {formatINR(a.agreedPrice)}
                       </span>
                     </button>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </Card>
@@ -1845,7 +1858,7 @@ export function BillingPage() {
                             GSTIN/UIN: <span className="font-bold">{state.profile.gstin}</span>
                           </div>
                         ) : (
-                          <div className="text-[10px] mt-1">Phone: {state.profile.phone}</div>
+                          <div className="text-[10px] mt-1">Phone: {state.profile.mobile}</div>
                         )}
                         <div className="text-[10px]">
                           State Name : {state.profile.state || 'Maharashtra'}, Code :{' '}
