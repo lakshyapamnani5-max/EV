@@ -181,8 +181,9 @@ export function computeAccountBalances(
   }
 
   for (const entry of Object.values(journalEntries || {})) {
-    if (dateFilter?.from && entry.date < dateFilter.from) continue;
-    if (dateFilter?.to && entry.date > dateFilter.to) continue;
+    const entryDay = (entry.date || '').trim().slice(0, 10);
+    if (dateFilter?.from && entryDay < dateFilter.from.slice(0, 10)) continue;
+    if (dateFilter?.to && entryDay > dateFilter.to.slice(0, 10)) continue;
     for (const line of entry.lines) {
       const target = balances[line.accountCode];
       if (!target) continue;

@@ -7,7 +7,6 @@ import {
   sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signOut,
-  updatePassword,
 } from 'firebase/auth';
 import { get, onDisconnect, onValue, ref, remove, runTransaction, set } from 'firebase/database';
 import { getDownloadURL, ref as storageRef, uploadBytes } from 'firebase/storage';
@@ -20,7 +19,7 @@ import type {
   UserRole,
 } from '../../types';
 import { firebaseConfig, getFirebaseServices, isFirebaseConfigured } from '../firebase/config';
-import { createEmptyBusinessState } from './seed';
+import { createCustomerBusinessState, createEmptyBusinessState } from './seed';
 import {
   addSparePartRecord,
   addVehicleRecord,
@@ -61,13 +60,14 @@ import type {
   SubscriptionCycle,
   SubscriptionPaymentRequest,
 } from '../../types';
-import { generateId, todayISO } from '../../utils/format';
+import { generateId, sanitizeUserAccount, todayISO } from '../../utils/format';
 
 export type SessionMode = 'firebase' | 'sandbox';
 
 interface ImpersonationBackup {
   token: string | null;
   mode: SessionMode;
+  businessId: string;
   adminUser: UserAccount;
   firebaseUser: UserAccount | null;
   firebaseSessionId: string | null;
@@ -75,6 +75,7 @@ interface ImpersonationBackup {
 
 let inMemoryAuthToken: string | null = null;
 let currentMode: SessionMode = 'sandbox';
+let activeBusinessId: string = DEFAULT_BUSINESS_ID;
 let activeFirebaseUser: UserAccount | null = null;
 let activeFirebaseSessionId: string | null = null;
 let impersonationBackup: ImpersonationBackup | null = null;
@@ -91,8 +92,17 @@ export function setSessionToken(token: string | null): void {
   inMemoryAuthToken = token;
 }
 
-function getBusinessPath(): string {
-  return `businesses/${DEFAULT_BUSINESS_ID}`;
+function getBusinessPath(businessId: string = activeBusinessId): string {
+  return `businesses/${businessId || DEFAULT_BUSINESS_ID}`;
+}
+
+function makeIsolatedBusinessId(uid: string): string {
+  const clean = uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 18);
+  return `biz_${clean || generateId('t')}`;
+}
+
+function isLegacyDefaultBusinessId(bizId?: string): boolean {
+  return !bizId || bizId === DEFAULT_BUSINESS_ID || bizId === 'biz_voltedge_main';
 }
 
 function getClientDeviceLabel(): string {
@@ -191,27 +201,97 @@ async function apiRequest<T>(
   return data as T;
 }
 
-async function findRtdbUserRecord(
+async function writeCustomerBusinessNodesToRtdb(
+  services: NonNullable<ReturnType<typeof getFirebaseServices>>,
+  businessId: string,
+  bizState: BusinessDatabaseState
+): Promise<void> {
+  const pathPrefix = getBusinessPath(businessId);
+  await set(ref(services.rtdb, `${pathPrefix}/profile`), stripUndefinedDeep(bizState.profile));
+  await set(ref(services.rtdb, `${pathPrefix}/settings`), stripUndefinedDeep(bizState.settings));
+  await set(ref(services.rtdb, `${pathPrefix}/branches`), stripUndefinedDeep(bizState.branches));
+  for (const [uKey, uVal] of Object.entries(bizState.users || {})) {
+    await set(ref(services.rtdb, `${pathPrefix}/users/${uKey}`), stripUndefinedDeep(uVal));
+  }
+}
+
+async function resolveUserBusinessIdInRtdb(
+  services: NonNullable<ReturnType<typeof getFirebaseServices>>,
   uid: string,
   email?: string
-): Promise<{ key: string; user: UserAccount } | null> {
+): Promise<{ businessId: string; platformAccount?: UserAccount } | null> {
+  const dirSnap = await get(ref(services.rtdb, `userDirectory/${uid}`)).catch(() => null);
+  if (dirSnap?.exists()) {
+    const dir = dirSnap.val() as { businessId?: string };
+    if (dir?.businessId) {
+      const pSnap = await get(ref(services.rtdb, `platformAccounts/${uid}`)).catch(() => null);
+      return {
+        businessId: dir.businessId,
+        platformAccount: pSnap?.exists() ? (pSnap.val() as UserAccount) : undefined,
+      };
+    }
+  }
+
+  const pSnap = await get(ref(services.rtdb, `platformAccounts/${uid}`)).catch(() => null);
+  if (pSnap?.exists()) {
+    const acc = pSnap.val() as UserAccount;
+    if (acc?.businessId) return { businessId: acc.businessId, platformAccount: acc };
+  }
+
+  const normalizedEmail = (email || '').trim().toLowerCase();
+  if (normalizedEmail) {
+    const allPlatformSnap = await get(ref(services.rtdb, 'platformAccounts')).catch(() => null);
+    if (allPlatformSnap?.exists()) {
+      const map = allPlatformSnap.val() as Record<string, UserAccount>;
+      const match = Object.values(map).find(
+        (u) => u?.email?.trim().toLowerCase() === normalizedEmail
+      );
+      if (match?.businessId) {
+        return { businessId: match.businessId, platformAccount: match };
+      }
+    }
+  }
+
+  return null;
+}
+
+async function findRtdbUserRecord(
+  uid: string,
+  email?: string,
+  explicitBusinessId?: string
+): Promise<{ key: string; user: UserAccount; businessId: string } | null> {
   const services = getFirebaseServices();
   if (!services || !services.auth.currentUser) return null;
 
-  const directSnap = await get(ref(services.rtdb, `${getBusinessPath()}/users/${uid}`));
-  if (directSnap.exists()) {
-    return { key: uid, user: directSnap.val() as UserAccount };
+  const resolved = await resolveUserBusinessIdInRtdb(services, uid, email);
+  const candidateBizId = explicitBusinessId || resolved?.businessId || activeBusinessId;
+
+  const directSnap = await get(
+    ref(services.rtdb, `${getBusinessPath(candidateBizId)}/users/${uid}`)
+  ).catch(() => null);
+  if (directSnap?.exists()) {
+    return { key: uid, user: directSnap.val() as UserAccount, businessId: candidateBizId };
+  }
+
+  if (resolved?.platformAccount) {
+    return {
+      key: resolved.platformAccount.uid,
+      user: resolved.platformAccount,
+      businessId: candidateBizId,
+    };
   }
 
   const targetEmail = (email || '').trim().toLowerCase();
   if (!targetEmail) return null;
 
-  const allSnap = await get(ref(services.rtdb, `${getBusinessPath()}/users`));
-  if (!allSnap.exists()) return null;
+  const allSnap = await get(ref(services.rtdb, `${getBusinessPath(candidateBizId)}/users`)).catch(
+    () => null
+  );
+  if (!allSnap?.exists()) return null;
   const allUsers = allSnap.val() as Record<string, UserAccount>;
   for (const [key, acc] of Object.entries(allUsers)) {
     if (acc?.email?.trim().toLowerCase() === targetEmail) {
-      return { key, user: acc };
+      return { key, user: acc, businessId: candidateBizId };
     }
   }
   return null;
@@ -261,33 +341,29 @@ function mergeUsersMap(
     const existingIsLocalPlaceholder = existing.uid.startsWith('usr_');
     const candidateIsLocalPlaceholder = user.uid.startsWith('usr_');
     if (existingIsLocalPlaceholder && !candidateIsLocalPlaceholder) {
-      byEmail.set(key, {
+      byEmail.set(key, sanitizeUserAccount({
         ...existing,
         ...user,
-        issuedPassword: user.issuedPassword || existing.issuedPassword,
         subscription: user.subscription || existing.subscription,
-      });
+      }));
     } else if (!existingIsLocalPlaceholder && candidateIsLocalPlaceholder) {
-      byEmail.set(key, {
+      byEmail.set(key, sanitizeUserAccount({
         ...user,
         ...existing,
-        issuedPassword: existing.issuedPassword || user.issuedPassword,
         subscription: existing.subscription || user.subscription,
-      });
+      }));
     } else if ((user.updatedAt || 0) >= (existing.updatedAt || 0)) {
-      byEmail.set(key, {
+      byEmail.set(key, sanitizeUserAccount({
         ...existing,
         ...user,
-        issuedPassword: user.issuedPassword || existing.issuedPassword,
         subscription: user.subscription || existing.subscription,
-      });
+      }));
     } else {
-      byEmail.set(key, {
+      byEmail.set(key, sanitizeUserAccount({
         ...user,
         ...existing,
-        issuedPassword: existing.issuedPassword || user.issuedPassword,
         subscription: existing.subscription || user.subscription,
-      });
+      }));
     }
   }
 
@@ -310,13 +386,20 @@ async function runFirebaseBusinessMutation(
     throw new Error('Firebase session is not initialized.');
   }
   const actor = activeFirebaseUser;
-  const bizRef = ref(services.rtdb, getBusinessPath());
+  const targetBizId = actor.businessId || activeBusinessId;
+  const bizRef = ref(services.rtdb, getBusinessPath(targetBizId));
   let mutationError: Error | null = null;
 
   const tx = await runTransaction(bizRef, (current) => {
     const copy: BusinessDatabaseState = current
       ? structuredClone(current)
-      : createEmptyBusinessState(actor.email);
+      : targetBizId === DEFAULT_BUSINESS_ID
+      ? createEmptyBusinessState(actor.email)
+      : createCustomerBusinessState({
+          businessId: targetBizId,
+          dealershipName: actor.subscription?.dealershipName || actor.name,
+          ownerUser: actor,
+        });
     copy.users = copy.users || {};
     copy.vehicles = copy.vehicles || {};
     copy.spareParts = copy.spareParts || {};
@@ -484,31 +567,89 @@ export const erpClient = {
         const uid = cred.user.uid;
         const token = await cred.user.getIdToken();
         setSessionToken(token);
-        const bizRef = ref(services.rtdb, getBusinessPath());
-        const snap = await get(bizRef);
+
+        // Determine isolated tenant businessId for this user BEFORE reading dealership state
+        const resolved = await resolveUserBusinessIdInRtdb(services, uid, normalizedEmail);
+        let targetBusinessId = resolved?.businessId || DEFAULT_BUSINESS_ID;
         let bizState: BusinessDatabaseState;
         let resolvedUser: UserAccount;
 
+        if (!resolved && normalizedEmail !== 'admin@drona.in') {
+          const defUsersSnap = await get(
+            ref(services.rtdb, `${getBusinessPath(DEFAULT_BUSINESS_ID)}/users`)
+          ).catch(() => null);
+          if (defUsersSnap?.exists()) {
+            const defUsers = defUsersSnap.val() as Record<string, UserAccount>;
+            const matched =
+              defUsers[uid] ||
+              Object.values(defUsers).find(
+                (u) => u?.email?.trim().toLowerCase() === normalizedEmail
+              );
+            if (matched) {
+              if (!isLegacyDefaultBusinessId(matched.businessId)) {
+                targetBusinessId = matched.businessId;
+              } else if (matched.role === 'owner' && matched.subscription && !matched.isPlatformAdmin) {
+                // Legacy provisioned customer never migrated out of default node -> isolate cleanly into 0000 tenant
+                targetBusinessId = makeIsolatedBusinessId(uid);
+              }
+            }
+          }
+        }
+
+        activeBusinessId = targetBusinessId;
+        const bizRef = ref(services.rtdb, getBusinessPath(targetBusinessId));
+        const snap = await get(bizRef);
+
         if (!snap.exists()) {
-          // First-run owner bootstrap for empty/null Firebase RTDB project
-          bizState = createEmptyBusinessState(normalizedEmail);
-          const ownerRecord: UserAccount = {
-            ...bizState.users['usr_owner_01'],
-            uid,
-            email: normalizedEmail,
-            name: cred.user.displayName || 'Admin',
-            isPlatformAdmin: true,
-          };
-          bizState.users = { [uid]: ownerRecord };
-          await set(bizRef, stripUndefinedDeep(bizState));
-          resolvedUser = ownerRecord;
+          if (targetBusinessId === DEFAULT_BUSINESS_ID) {
+            // First-run owner bootstrap for empty/null Firebase RTDB project
+            bizState = createEmptyBusinessState(normalizedEmail);
+            const ownerRecord: UserAccount = {
+              ...bizState.users['usr_owner_01'],
+              uid,
+              businessId: DEFAULT_BUSINESS_ID,
+              email: normalizedEmail,
+              name: cred.user.displayName || 'Admin',
+              isPlatformAdmin: true,
+            };
+            bizState.users = { [uid]: ownerRecord };
+            await writeCustomerBusinessNodesToRtdb(services, DEFAULT_BUSINESS_ID, bizState).catch(
+              async () => {
+                await set(bizRef, stripUndefinedDeep(bizState));
+              }
+            );
+            resolvedUser = ownerRecord;
+          } else if (resolved?.platformAccount) {
+            // Newly provisioned customer signing in for first time -> initialize zeroed-out 0000 workspace
+            const pAcc: UserAccount = {
+              ...resolved.platformAccount,
+              uid,
+              businessId: targetBusinessId,
+              isPlatformAdmin: false,
+            };
+            bizState = createCustomerBusinessState({
+              businessId: targetBusinessId,
+              dealershipName: pAcc.subscription?.dealershipName || pAcc.name,
+              ownerUser: pAcc,
+            });
+            await writeCustomerBusinessNodesToRtdb(services, targetBusinessId, bizState);
+            resolvedUser = pAcc;
+          } else {
+            await signOut(services.auth).catch(() => {});
+            setSessionToken(null);
+            activeBusinessId = DEFAULT_BUSINESS_ID;
+            throw new Error(
+              'Your Firebase account is authenticated, but not provisioned under any dealership.'
+            );
+          }
         } else {
           bizState = normalizeRtdbState(snap.val());
           let foundUser =
             bizState.users?.[uid] ||
             Object.values(bizState.users || {}).find(
               (u) => u.email.toLowerCase() === normalizedEmail
-            );
+            ) ||
+            resolved?.platformAccount;
 
           if (!foundUser && !staticHostDetected) {
             try {
@@ -519,11 +660,11 @@ export const erpClient = {
                   (u) => u.email.toLowerCase() === normalizedEmail
                 );
               if (localUser) {
-                foundUser = { ...localUser, uid };
+                foundUser = { ...localUser, uid, businessId: targetBusinessId };
                 await set(
-                  ref(services.rtdb, `${getBusinessPath()}/users/${uid}`),
+                  ref(services.rtdb, `${getBusinessPath(targetBusinessId)}/users/${uid}`),
                   stripUndefinedDeep(foundUser)
-                );
+                ).catch(() => {});
               }
             } catch {
               // Local state check failed or running on static host
@@ -533,21 +674,24 @@ export const erpClient = {
           if (!foundUser) {
             await signOut(services.auth).catch(() => {});
             setSessionToken(null);
+            activeBusinessId = DEFAULT_BUSINESS_ID;
             throw new Error(
               'Your Firebase account is authenticated, but not provisioned under this dealership.'
             );
           }
-          resolvedUser = foundUser;
+          resolvedUser = {
+            ...foundUser,
+            businessId: targetBusinessId,
+          };
         }
 
-        // Enforce per-ID concurrent login limit in Firebase RTDB
+        // Enforce per-ID concurrent login limit inside this dealership
         const existingSessions = Object.values(bizState.activeSessions?.[uid] || {});
         const allowance = evaluateLoginAllowance({
           user: resolvedUser,
           activeSessions: existingSessions,
         });
         if (!allowance.allowed) {
-          // Never lock out the Super Admin due to stale sessions from closed tabs — recycle oldest session
           if (resolvedUser.isPlatformAdmin && existingSessions.length > 0 && resolvedUser.status === 'active') {
             const sortedOldest = [...existingSessions].sort(
               (a, b) => (a.lastSeenAt || a.createdAt || 0) - (b.lastSeenAt || b.createdAt || 0)
@@ -555,19 +699,23 @@ export const erpClient = {
             const excess = Math.max(1, existingSessions.length - (resolvedUser.maxConcurrentLogins || 5) + 1);
             for (const stale of sortedOldest.slice(0, excess)) {
               await remove(
-                ref(services.rtdb, `${getBusinessPath()}/activeSessions/${uid}/${stale.sessionId}`)
+                ref(services.rtdb, `${getBusinessPath(targetBusinessId)}/activeSessions/${uid}/${stale.sessionId}`)
               ).catch(() => {});
             }
           } else {
             await signOut(services.auth).catch(() => {});
             setSessionToken(null);
+            activeBusinessId = DEFAULT_BUSINESS_ID;
             throw new Error(allowance.reason || 'Login limit reached for this account.');
           }
         }
 
         const sessionId = generateId('sess');
         const now = Date.now();
-        const sessionRef = ref(services.rtdb, `${getBusinessPath()}/activeSessions/${uid}/${sessionId}`);
+        const sessionRef = ref(
+          services.rtdb,
+          `${getBusinessPath(targetBusinessId)}/activeSessions/${uid}/${sessionId}`
+        );
         await set(sessionRef, {
           sessionId,
           uid,
@@ -575,7 +723,6 @@ export const erpClient = {
           createdAt: now,
           lastSeenAt: now,
         });
-        // Automatically clear session in Firebase RTDB when the browser tab closes or disconnects
         onDisconnect(sessionRef).remove().catch(() => {});
 
         activeFirebaseUser = resolvedUser;
@@ -586,7 +733,6 @@ export const erpClient = {
       } catch (fbErr) {
         firebaseLoginError = fbErr;
         const msg = (fbErr as Error).message || '';
-        // Always propagate login-limit / account-suspension / provisioning / forced-firebase errors directly
         if (
           msg.includes('Maximum active login limit') ||
           msg.includes('deactivated') ||
@@ -606,6 +752,7 @@ export const erpClient = {
         body: { email, password, deviceLabel: getClientDeviceLabel() },
       });
       currentMode = 'sandbox';
+      activeBusinessId = res.user.businessId || DEFAULT_BUSINESS_ID;
       activeFirebaseUser = null;
       activeFirebaseSessionId = null;
       setSessionToken(res.token);
@@ -646,11 +793,11 @@ export const erpClient = {
 
   async logout(): Promise<void> {
     if (impersonationBackup) {
-      // Clear impersonation token cleanly before signing out underlying session
       await apiRequest('/api/auth/logout', { method: 'POST' }).catch(() => {});
       const prev = impersonationBackup;
       impersonationBackup = null;
       currentMode = prev.mode;
+      activeBusinessId = prev.businessId;
       activeFirebaseUser = prev.firebaseUser;
       activeFirebaseSessionId = prev.firebaseSessionId;
       inMemoryAuthToken = prev.token;
@@ -661,7 +808,7 @@ export const erpClient = {
         await remove(
           ref(
             services.rtdb,
-            `${getBusinessPath()}/activeSessions/${activeFirebaseUser.uid}/${activeFirebaseSessionId}`
+            `${getBusinessPath(activeBusinessId)}/activeSessions/${activeFirebaseUser.uid}/${activeFirebaseSessionId}`
           )
         ).catch(() => {});
       }
@@ -672,34 +819,49 @@ export const erpClient = {
       await apiRequest('/api/auth/logout', { method: 'POST' }).catch(() => {});
     }
     currentMode = 'sandbox';
+    activeBusinessId = DEFAULT_BUSINESS_ID;
     setSessionToken(null);
   },
 
   async getState(): Promise<BusinessDatabaseState> {
     let state: BusinessDatabaseState;
     let localServerState: BusinessDatabaseState | null = null;
+    const isAdminHome =
+      !isImpersonatingSession() &&
+      Boolean(activeFirebaseUser?.isPlatformAdmin) &&
+      activeBusinessId === DEFAULT_BUSINESS_ID;
 
     if (currentMode === 'firebase') {
       const services = getFirebaseServices();
       if (!services) throw new Error('Firebase not initialized.');
-      const snap = await get(ref(services.rtdb, getBusinessPath()));
+      const snap = await get(ref(services.rtdb, getBusinessPath(activeBusinessId)));
       state = normalizeRtdbState(snap.exists() ? snap.val() : {});
-      // Also merge any accounts persisted on server when Express backend is present
+
+      if (isAdminHome) {
+        const pSnap = await get(ref(services.rtdb, 'platformAccounts')).catch(() => null);
+        if (pSnap?.exists()) {
+          state.users = mergeUsersMap(state.users, pSnap.val() as Record<string, UserAccount>);
+        }
+        const reqSnap = await get(ref(services.rtdb, 'platformConfig/paymentRequests')).catch(
+          () => null
+        );
+        if (reqSnap?.exists()) {
+          state.subscriptionPaymentRequests = {
+            ...(state.subscriptionPaymentRequests || {}),
+            ...(reqSnap.val() as Record<string, SubscriptionPaymentRequest>),
+          };
+        }
+      } else if (!state.adminUpiConfig) {
+        const upiSnap = await get(ref(services.rtdb, 'platformConfig/upi')).catch(() => null);
+        if (upiSnap?.exists()) {
+          state.adminUpiConfig = upiSnap.val() as AdminUpiConfig;
+        }
+      }
+
       if (!staticHostDetected) {
         try {
           localServerState = await apiRequest<BusinessDatabaseState>('/api/state');
-          if (localServerState?.users) {
-            const rtdbEmails = new Set(
-              Object.values(state.users || {}).map((u) => u.email.toLowerCase())
-            );
-            for (const localAcc of Object.values(localServerState.users)) {
-              if (!rtdbEmails.has(localAcc.email.toLowerCase())) {
-                await set(
-                  ref(services.rtdb, `${getBusinessPath()}/users/${localAcc.uid}`),
-                  stripUndefinedDeep(localAcc)
-                ).catch(() => {});
-              }
-            }
+          if (isAdminHome && localServerState?.users) {
             state.users = mergeUsersMap(localServerState.users, state.users);
           }
           if (!state.adminUpiConfig && localServerState?.adminUpiConfig) {
@@ -720,20 +882,19 @@ export const erpClient = {
         const services = getFirebaseServices();
         if (services && services.auth.currentUser) {
           currentMode = 'firebase';
-          const snap = await get(ref(services.rtdb, getBusinessPath()));
+          const snap = await get(ref(services.rtdb, getBusinessPath(activeBusinessId)));
           return normalizeRtdbState(snap.exists() ? snap.val() : {});
         }
         throw new Error('Your session expired. Please sign in again.');
       }
       state = await apiRequest<BusinessDatabaseState>('/api/state');
-      if (isFirebaseConfigured) {
+      if (isFirebaseConfigured && isAdminHome) {
         try {
           const services = getFirebaseServices();
           if (services && services.auth.currentUser) {
-            const userSnap = await get(ref(services.rtdb, `${getBusinessPath()}/users`));
-            if (userSnap.exists()) {
-              const rtdbUsers = userSnap.val() as Record<string, UserAccount>;
-              state.users = mergeUsersMap(state.users, rtdbUsers);
+            const pSnap = await get(ref(services.rtdb, 'platformAccounts')).catch(() => null);
+            if (pSnap?.exists()) {
+              state.users = mergeUsersMap(state.users, pSnap.val() as Record<string, UserAccount>);
             }
           }
         } catch {
@@ -747,12 +908,14 @@ export const erpClient = {
 
   subscribeFirebaseBusiness(
     onData: (state: BusinessDatabaseState) => void,
-    onError: (err: Error) => void
+    onError: (err: Error) => void,
+    businessId?: string
   ): () => void {
     if (currentMode !== 'firebase') return () => {};
     const services = getFirebaseServices();
     if (!services) return () => {};
-    const dbRef = ref(services.rtdb, getBusinessPath());
+    const targetBizId = businessId || activeBusinessId;
+    const dbRef = ref(services.rtdb, getBusinessPath(targetBizId));
     return onValue(
       dbRef,
       (snap) => {
@@ -834,7 +997,7 @@ export const erpClient = {
     itemId: string;
     lotId?: string;
     quantity: number;
-    reason: 'Defective' | 'Damaged' | 'Missing' | 'Warranty Claim' | 'Other';
+    reason: 'Defective' | 'Damaged' | 'Missing' | 'Warranty Claim' | 'Wrong Entry' | 'Other';
     description: string;
     date: string;
     ownerEmail: string;
@@ -1053,6 +1216,7 @@ export const erpClient = {
       const res = await runFirebaseBusinessMutation((ws, actor) => {
         const out = processSaleInvoice(ws, actor, {
           operationId: String(payload.operationId || generateId('op_inv')),
+          draftId: payload.draftId ? String(payload.draftId) : undefined,
           branchId: actor.branchId || DEFAULT_BRANCH_ID,
           customerId: String(payload.customerId || ''),
           invoiceType: payload.invoiceType === 'NON_GST' ? 'NON_GST' : 'GST',
@@ -1334,7 +1498,7 @@ export const erpClient = {
           const now = Date.now();
           const newUserRecord: UserAccount = {
             uid: targetUid,
-            businessId: DEFAULT_BUSINESS_ID,
+            businessId: activeBusinessId,
             branchId: DEFAULT_BRANCH_ID,
             name,
             email,
@@ -1350,9 +1514,15 @@ export const erpClient = {
             updatedAt: now,
           };
           await set(
-            ref(services.rtdb, `${getBusinessPath()}/users/${targetUid}`),
+            ref(services.rtdb, `${getBusinessPath(activeBusinessId)}/users/${targetUid}`),
             stripUndefinedDeep(newUserRecord)
           );
+          await set(ref(services.rtdb, `userDirectory/${targetUid}`), {
+            uid: targetUid,
+            email,
+            businessId: activeBusinessId,
+            role,
+          }).catch(() => {});
         } catch (rtdbErr) {
           console.warn('Firebase RTDB user write warning:', rtdbErr);
         }
@@ -1405,7 +1575,7 @@ export const erpClient = {
             updatedAt: Date.now(),
           };
           await set(
-            ref(services.rtdb, `${getBusinessPath()}/users/${match.key}`),
+            ref(services.rtdb, `${getBusinessPath(match.businessId)}/users/${match.key}`),
             stripUndefinedDeep(updated)
           );
           rtdbUpdated = true;
@@ -1443,37 +1613,46 @@ export const erpClient = {
     }
 
     let createdUid = '';
-    // 1. Create in Firebase Auth so auth check in Firebase Authentication Console passes
+    // 1. Create / verify in Firebase Auth so customer login authenticates as THIS account
     if (isFirebaseConfigured) {
+      const secondaryApp = initializeApp(firebaseConfig, `provision_${Date.now()}`);
       try {
-        const secondaryApp = initializeApp(firebaseConfig, `provision_${Date.now()}`);
-        try {
-          const secondaryAuth = getAuth(secondaryApp);
-          const cred = await createUserWithEmailAndPassword(secondaryAuth, email, password);
-          createdUid = cred.user.uid;
-          await signOut(secondaryAuth).catch(() => {});
-        } catch (authErr: any) {
-          if (authErr.code === 'auth/email-already-in-use') {
-            try {
-              const secondaryAuth = getAuth(secondaryApp);
-              const cred = await signInWithEmailAndPassword(secondaryAuth, email, password);
-              createdUid = cred.user.uid;
-              await signOut(secondaryAuth).catch(() => {});
-            } catch {
-              // Email already in Auth
+        const secondaryAuth = getAuth(secondaryApp);
+        const cred = await createUserWithEmailAndPassword(secondaryAuth, email, password);
+        createdUid = cred.user.uid;
+        await signOut(secondaryAuth).catch(() => {});
+      } catch (authErr: any) {
+        if (authErr?.code === 'auth/email-already-in-use') {
+          try {
+            const secondaryAuth = getAuth(secondaryApp);
+            const cred = await signInWithEmailAndPassword(secondaryAuth, email, password);
+            createdUid = cred.user.uid;
+            await signOut(secondaryAuth).catch(() => {});
+          } catch {
+            // Check if already tracked in platformAccounts / RTDB before throwing
+            const services = getFirebaseServices();
+            if (services && services.auth.currentUser) {
+              const existingMatch = await resolveUserBusinessIdInRtdb(services, '', email);
+              if (existingMatch?.platformAccount?.uid) {
+                createdUid = existingMatch.platformAccount.uid;
+              }
             }
-          } else {
-            console.warn('Firebase Auth user creation warning:', authErr);
+            if (!createdUid && staticHostDetected) {
+              throw new Error(
+                'This email already exists in Firebase Authentication with a different password.'
+              );
+            }
           }
-        } finally {
-          await deleteApp(secondaryApp).catch(() => {});
+        } else {
+          console.warn('Firebase Auth user creation warning:', authErr);
         }
-      } catch (secErr) {
-        console.warn('Secondary app initialization warning:', secErr);
+      } finally {
+        await deleteApp(secondaryApp).catch(() => {});
       }
     }
 
     const targetUid = createdUid || generateId('usr');
+    const newBusinessId = makeIsolatedBusinessId(targetUid);
     const now = Date.now();
     const subscription = buildAccountSubscription({
       dealershipName,
@@ -1507,7 +1686,7 @@ export const erpClient = {
 
     const newAccountRecord: UserAccount = {
       uid: targetUid,
-      businessId: DEFAULT_BUSINESS_ID,
+      businessId: newBusinessId,
       branchId: DEFAULT_BRANCH_ID,
       name,
       email,
@@ -1516,29 +1695,39 @@ export const erpClient = {
       permissions: { ...ROLE_DEFAULT_PERMISSIONS[role] },
       status: subscription.status === 'Suspended' ? 'inactive' : 'active',
       maxConcurrentLogins,
-      issuedPassword: password,
       subscription,
+      isPlatformAdmin: false,
       createdAt: now,
       updatedAt: now,
     };
 
-    // 2. Store directly in Firebase Realtime Database (stripped of undefined fields!)
     const cleanAccountRecord = stripUndefinedDeep(newAccountRecord);
+    const freshIsolatedBusiness = createCustomerBusinessState({
+      businessId: newBusinessId,
+      dealershipName,
+      ownerUser: cleanAccountRecord,
+    });
+
+    // 2. Initialize isolated 0000 business + directory index in Firebase RTDB
     if (isFirebaseConfigured) {
       const services = getFirebaseServices();
       if (services && services.auth.currentUser) {
         try {
-          await set(
-            ref(services.rtdb, `${getBusinessPath()}/users/${targetUid}`),
-            cleanAccountRecord
-          );
+          await writeCustomerBusinessNodesToRtdb(services, newBusinessId, freshIsolatedBusiness);
+          await set(ref(services.rtdb, `userDirectory/${targetUid}`), {
+            uid: targetUid,
+            email,
+            businessId: newBusinessId,
+            role,
+          });
+          await set(ref(services.rtdb, `platformAccounts/${targetUid}`), cleanAccountRecord);
         } catch (rtdbErr) {
-          console.warn('Firebase RTDB user write warning:', rtdbErr);
+          console.warn('Firebase RTDB multi-tenant provision warning:', rtdbErr);
         }
       }
     }
 
-    // 3. Mirror to local API server only when Express backend is available
+    // 3. Mirror to local Express multi-tenant backend when available
     let finalState: BusinessDatabaseState | undefined;
     let finalAccount: UserAccount = cleanAccountRecord;
     if (!(staticHostDetected && currentMode === 'firebase')) {
@@ -1550,6 +1739,7 @@ export const erpClient = {
             body: {
               ...payload,
               uid: targetUid,
+              businessId: newBusinessId,
             },
           }
         );
@@ -1588,9 +1778,10 @@ export const erpClient = {
       const services = getFirebaseServices();
       if (services && services.auth.currentUser) {
         try {
-          const match = await findRtdbUserRecord(uid, emailForLookup);
+          const match = await findRtdbUserRecord(uid, emailForLookup, existingFallback?.businessId);
           const targetKey = match?.key || uid;
-          const userRef = ref(services.rtdb, `${getBusinessPath()}/users/${targetKey}`);
+          const targetBizId = match?.businessId || existingFallback?.businessId || activeBusinessId;
+          const userRef = ref(services.rtdb, `${getBusinessPath(targetBizId)}/users/${targetKey}`);
           const current: UserAccount | null = match?.user
             ? match.user
             : existingFallback
@@ -1599,46 +1790,7 @@ export const erpClient = {
 
           if (current) {
             const subPayload = apiPayload.subscription as Record<string, unknown> | undefined;
-            const nextPassword = String(apiPayload.password || '').trim();
-
-            // Sync password change to Firebase Authentication when old password is known
-            if (
-              nextPassword.length >= 6 &&
-              current.email &&
-              nextPassword !== current.issuedPassword
-            ) {
-              try {
-                const secondaryApp = initializeApp(firebaseConfig, `pw_${Date.now()}`);
-                try {
-                  const secondaryAuth = getAuth(secondaryApp);
-                  if (current.issuedPassword) {
-                    const secCred = await signInWithEmailAndPassword(
-                      secondaryAuth,
-                      current.email.trim().toLowerCase(),
-                      current.issuedPassword
-                    );
-                    await updatePassword(secCred.user, nextPassword);
-                    await signOut(secondaryAuth).catch(() => {});
-                  }
-                } catch (pwErr: any) {
-                  if (pwErr?.code === 'auth/user-not-found') {
-                    const secondaryAuth = getAuth(secondaryApp);
-                    await createUserWithEmailAndPassword(
-                      secondaryAuth,
-                      current.email.trim().toLowerCase(),
-                      nextPassword
-                    ).catch(() => {});
-                    await signOut(secondaryAuth).catch(() => {});
-                  }
-                } finally {
-                  await deleteApp(secondaryApp).catch(() => {});
-                }
-              } catch {
-                // Continue saving RTDB record even if Firebase Auth password sync could not verify prior password
-              }
-            }
-
-            const updated: UserAccount = {
+            const updated: UserAccount = sanitizeUserAccount({
               ...current,
               name: apiPayload.name ? String(apiPayload.name).trim() : current.name,
               mobile:
@@ -1654,7 +1806,6 @@ export const erpClient = {
                   ? 'inactive'
                   : 'active'
                 : current.status,
-              issuedPassword: nextPassword.length >= 6 ? nextPassword : current.issuedPassword,
               subscription: subPayload
                 ? buildAccountSubscription({
                     dealershipName: String(
@@ -1719,9 +1870,14 @@ export const erpClient = {
                   })
                 : current.subscription,
               updatedAt: Date.now(),
-            };
+            });
             rtdbUpdatedAccount = stripUndefinedDeep(updated);
             await set(userRef, rtdbUpdatedAccount);
+            if (!updated.isPlatformAdmin && targetBizId !== DEFAULT_BUSINESS_ID) {
+              await set(ref(services.rtdb, `platformAccounts/${targetKey}`), rtdbUpdatedAccount).catch(
+                () => {}
+              );
+            }
           }
         } catch (e) {
           console.warn('RTDB updateAccount error:', e);
@@ -1801,9 +1957,15 @@ export const erpClient = {
                 updatedAt: Date.now(),
               });
               await set(
-                ref(services.rtdb, `${getBusinessPath()}/users/${match.key}`),
+                ref(services.rtdb, `${getBusinessPath(match.businessId)}/users/${match.key}`),
                 rtdbUpdatedAccount
               );
+              if (!current.isPlatformAdmin && match.businessId !== DEFAULT_BUSINESS_ID) {
+                await set(
+                  ref(services.rtdb, `platformAccounts/${match.key}`),
+                  rtdbUpdatedAccount
+                ).catch(() => {});
+              }
             }
           }
         } catch (e) {
@@ -1845,7 +2007,9 @@ export const erpClient = {
       const services = getFirebaseServices();
       if (services && services.auth.currentUser) {
         try {
-          await remove(ref(services.rtdb, `${getBusinessPath()}/activeSessions/${uid}`));
+          const match = await findRtdbUserRecord(uid, email);
+          const targetBizId = match?.businessId || activeBusinessId;
+          await remove(ref(services.rtdb, `${getBusinessPath(targetBizId)}/activeSessions/${uid}`));
         } catch (e) {
           console.warn('RTDB revokeSessions error:', e);
         }
@@ -1875,22 +2039,43 @@ export const erpClient = {
       throw new Error('Only Platform Administrators can sign in as a customer account.');
     }
 
+    const services = isFirebaseConfigured ? getFirebaseServices() : null;
+    let targetBusinessId =
+      target.businessId && !isLegacyDefaultBusinessId(target.businessId)
+        ? target.businessId
+        : makeIsolatedBusinessId(target.uid);
+
+    if (services?.auth.currentUser && isLegacyDefaultBusinessId(target.businessId)) {
+      const resolved = await resolveUserBusinessIdInRtdb(services, target.uid, target.email);
+      if (resolved?.businessId && !isLegacyDefaultBusinessId(resolved.businessId)) {
+        targetBusinessId = resolved.businessId;
+      }
+    }
+
     let serverToken: string | null = null;
     let serverUser: Partial<UserAccount> | null = null;
+    let serverState: BusinessDatabaseState | null = null;
     if (!(staticHostDetected && currentMode === 'firebase')) {
       try {
-        // Request a verified server-side impersonation token when Express backend is running
-        const res = await apiRequest<{ token: string; user: UserAccount }>(
-          `/api/admin/accounts/${encodeURIComponent(target.uid)}/impersonate`,
-          {
-            method: 'POST',
-            body: { email: target.email, account: target },
-          }
-        );
+        const res = await apiRequest<{
+          token: string;
+          user: UserAccount;
+          state?: BusinessDatabaseState;
+        }>(`/api/admin/accounts/${encodeURIComponent(target.uid)}/impersonate`, {
+          method: 'POST',
+          body: {
+            email: target.email,
+            businessId: targetBusinessId,
+            account: { ...target, businessId: targetBusinessId },
+          },
+        });
         serverToken = res.token;
         serverUser = res.user;
+        serverState = res.state || null;
+        if (res.user?.businessId && !isLegacyDefaultBusinessId(res.user.businessId)) {
+          targetBusinessId = res.user.businessId;
+        }
       } catch (apiErr) {
-        // On static Vercel + Firebase Auth/RTDB deployment, allow verified Platform Admin session directly
         if (currentMode !== 'firebase') {
           throw apiErr;
         }
@@ -1901,28 +2086,54 @@ export const erpClient = {
       impersonationBackup = {
         token: inMemoryAuthToken,
         mode: currentMode,
+        businessId: activeBusinessId,
         adminUser: currentAdmin,
         firebaseUser: activeFirebaseUser,
         firebaseSessionId: activeFirebaseSessionId,
       };
     }
 
-    const { issuedPassword: _hidden, ...safeTarget } = target;
+    const safeTarget = sanitizeUserAccount(target);
     const impersonatedUser: UserAccount = {
       ...safeTarget,
       ...(serverUser || {}),
+      businessId: targetBusinessId,
       subscription: target.subscription || serverUser?.subscription,
       isPlatformAdmin: false,
     };
 
+    activeBusinessId = targetBusinessId;
     if (serverToken) {
       inMemoryAuthToken = serverToken;
     }
+
     if (currentMode === 'firebase') {
       activeFirebaseUser = impersonatedUser;
+      if (services?.auth.currentUser) {
+        const snap = await get(ref(services.rtdb, getBusinessPath(targetBusinessId))).catch(
+          () => null
+        );
+        if (!snap || !snap.exists()) {
+          const freshBiz = createCustomerBusinessState({
+            businessId: targetBusinessId,
+            dealershipName: impersonatedUser.subscription?.dealershipName || impersonatedUser.name,
+            ownerUser: impersonatedUser,
+          });
+          await writeCustomerBusinessNodesToRtdb(services, targetBusinessId, freshBiz).catch(
+            () => {}
+          );
+          await set(ref(services.rtdb, `userDirectory/${impersonatedUser.uid}`), {
+            uid: impersonatedUser.uid,
+            email: impersonatedUser.email,
+            businessId: targetBusinessId,
+            role: impersonatedUser.role,
+          }).catch(() => {});
+          return { user: impersonatedUser, state: freshBiz };
+        }
+      }
     }
 
-    const state = await this.getState();
+    const state = serverState && currentMode !== 'firebase' ? serverState : await this.getState();
     return { user: impersonatedUser, state };
   },
 
@@ -1930,13 +2141,13 @@ export const erpClient = {
     if (!impersonationBackup) {
       throw new Error('No active admin session to restore.');
     }
-    // Revoke the temporary impersonation token on server
     await apiRequest('/api/auth/logout', { method: 'POST' }).catch(() => {});
 
     const prev = impersonationBackup;
     impersonationBackup = null;
     inMemoryAuthToken = prev.token;
     currentMode = prev.mode;
+    activeBusinessId = prev.businessId || DEFAULT_BUSINESS_ID;
     activeFirebaseUser = prev.firebaseUser;
     activeFirebaseSessionId = prev.firebaseSessionId;
 
@@ -1979,9 +2190,15 @@ export const erpClient = {
                 updatedAt: Date.now(),
               });
               await set(
-                ref(services.rtdb, `${getBusinessPath()}/users/${match.key}`),
+                ref(services.rtdb, `${getBusinessPath(match.businessId)}/users/${match.key}`),
                 rtdbUpdatedUser
               );
+              if (!current.isPlatformAdmin && match.businessId !== DEFAULT_BUSINESS_ID) {
+                await set(
+                  ref(services.rtdb, `platformAccounts/${match.key}`),
+                  rtdbUpdatedUser
+                ).catch(() => {});
+              }
             }
           }
         } catch (e) {
@@ -1996,7 +2213,7 @@ export const erpClient = {
         refreshed.users = mergeUsersMap(refreshed.users, {
           [rtdbUpdatedUser.uid]: rtdbUpdatedUser,
         });
-        const { issuedPassword: _hidden, ...safeRtdbUser } = rtdbUpdatedUser;
+        const safeRtdbUser = sanitizeUserAccount(rtdbUpdatedUser);
         return { user: safeRtdbUser, state: refreshed };
       }
       return { state: refreshed };
@@ -2015,7 +2232,7 @@ export const erpClient = {
           [rtdbUpdatedUser.uid]: rtdbUpdatedUser,
         });
       }
-      const { issuedPassword: _hidden, ...safeRtdbUser } = (rtdbUpdatedUser || res.user) as UserAccount;
+      const safeRtdbUser = sanitizeUserAccount((rtdbUpdatedUser || res.user) as UserAccount);
       return { user: safeRtdbUser, state: res.state };
     } catch (apiErr) {
       if (currentMode === 'firebase' && (rtdbUpdatedUser || isStaticApiUnavailable(apiErr))) {
@@ -2024,7 +2241,7 @@ export const erpClient = {
           refreshed.users = mergeUsersMap(refreshed.users, {
             [rtdbUpdatedUser.uid]: rtdbUpdatedUser,
           });
-          const { issuedPassword: _hidden, ...safeRtdbUser } = rtdbUpdatedUser;
+          const safeRtdbUser = sanitizeUserAccount(rtdbUpdatedUser);
           return { user: safeRtdbUser, state: refreshed };
         }
         return { state: refreshed };
@@ -2053,10 +2270,12 @@ export const erpClient = {
     if (isFirebaseConfigured) {
       const services = getFirebaseServices();
       if (services && services.auth.currentUser) {
+        const cleanUpi = stripUndefinedDeep(nextConfig);
         await set(
-          ref(services.rtdb, `${getBusinessPath()}/adminUpiConfig`),
-          stripUndefinedDeep(nextConfig)
-        );
+          ref(services.rtdb, `${getBusinessPath(DEFAULT_BUSINESS_ID)}/adminUpiConfig`),
+          cleanUpi
+        ).catch(() => {});
+        await set(ref(services.rtdb, 'platformConfig/upi'), cleanUpi).catch(() => {});
       }
     }
 
@@ -2120,13 +2339,18 @@ export const erpClient = {
           paymentMethod: payload.paymentMethod || 'UPI QR',
           submittedDate: todayISO(),
         });
+        const cleanReq = stripUndefinedDeep(createdRequest);
         await set(
           ref(
             services.rtdb,
-            `${getBusinessPath()}/subscriptionPaymentRequests/${createdRequest.id}`
+            `${getBusinessPath(match?.businessId || activeBusinessId)}/subscriptionPaymentRequests/${createdRequest.id}`
           ),
-          stripUndefinedDeep(createdRequest)
-        );
+          cleanReq
+        ).catch(() => {});
+        await set(
+          ref(services.rtdb, `platformConfig/paymentRequests/${createdRequest.id}`),
+          cleanReq
+        ).catch(() => {});
       }
     }
 
@@ -2194,12 +2418,14 @@ export const erpClient = {
     if (isFirebaseConfigured) {
       const services = getFirebaseServices();
       if (services && services.auth.currentUser) {
+        const pReqRef = ref(services.rtdb, `platformConfig/paymentRequests/${requestId}`);
         const reqRef = ref(
           services.rtdb,
-          `${getBusinessPath()}/subscriptionPaymentRequests/${requestId}`
+          `${getBusinessPath(DEFAULT_BUSINESS_ID)}/subscriptionPaymentRequests/${requestId}`
         );
-        const reqSnap = await get(reqRef);
-        const existingReq: SubscriptionPaymentRequest | null = reqSnap.exists()
+        const pSnap = await get(pReqRef).catch(() => null);
+        const reqSnap = pSnap?.exists() ? pSnap : await get(reqRef).catch(() => null);
+        const existingReq: SubscriptionPaymentRequest | null = reqSnap?.exists()
           ? (reqSnap.val() as SubscriptionPaymentRequest)
           : requestFallback || null;
 
@@ -2223,10 +2449,17 @@ export const erpClient = {
               updatedAt: Date.now(),
             });
             await set(
-              ref(services.rtdb, `${getBusinessPath()}/users/${match.key}`),
+              ref(services.rtdb, `${getBusinessPath(match.businessId)}/users/${match.key}`),
               rtdbUpdatedAccount
             );
-            await set(reqRef, rtdbApprovedReq);
+            if (!current.isPlatformAdmin && match.businessId !== DEFAULT_BUSINESS_ID) {
+              await set(
+                ref(services.rtdb, `platformAccounts/${match.key}`),
+                rtdbUpdatedAccount
+              ).catch(() => {});
+            }
+            await set(pReqRef, rtdbApprovedReq).catch(() => {});
+            await set(reqRef, rtdbApprovedReq).catch(() => {});
           }
         }
       }
@@ -2313,12 +2546,14 @@ export const erpClient = {
     if (isFirebaseConfigured) {
       const services = getFirebaseServices();
       if (services && services.auth.currentUser) {
+        const pReqRef = ref(services.rtdb, `platformConfig/paymentRequests/${requestId}`);
         const reqRef = ref(
           services.rtdb,
-          `${getBusinessPath()}/subscriptionPaymentRequests/${requestId}`
+          `${getBusinessPath(DEFAULT_BUSINESS_ID)}/subscriptionPaymentRequests/${requestId}`
         );
-        const reqSnap = await get(reqRef);
-        const existingReq: SubscriptionPaymentRequest | null = reqSnap.exists()
+        const pSnap = await get(pReqRef).catch(() => null);
+        const reqSnap = pSnap?.exists() ? pSnap : await get(reqRef).catch(() => null);
+        const existingReq: SubscriptionPaymentRequest | null = reqSnap?.exists()
           ? (reqSnap.val() as SubscriptionPaymentRequest)
           : requestFallback || null;
 
@@ -2330,7 +2565,8 @@ export const erpClient = {
               reason
             )
           );
-          await set(reqRef, rtdbRejectedReq);
+          await set(pReqRef, rtdbRejectedReq).catch(() => {});
+          await set(reqRef, rtdbRejectedReq).catch(() => {});
         }
       }
     }

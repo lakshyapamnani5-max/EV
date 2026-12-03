@@ -59,7 +59,15 @@ export interface BranchRecord {
   updatedAt: number;
 }
 
-export type InvoiceSeriesType = 'GST' | 'NON_GST' | 'OWNER_NON_GST';
+export interface CustomBillType {
+  id: string;
+  name: string;
+  prefix: string;
+  isGst: boolean;
+  nextNumber?: number;
+}
+
+export type InvoiceSeriesType = 'GST' | 'NON_GST' | 'OWNER_NON_GST' | (string & {});
 
 export interface FinancialSettings {
   financialYear: string;
@@ -67,6 +75,7 @@ export interface FinancialSettings {
   gstInvoicePrefix: string;
   nonGstInvoicePrefix: string;
   ownerNonGstPrefix?: string;
+  customBillTypes?: CustomBillType[];
   purchasePrefix: string;
   creditNotePrefix?: string;
   defaultVehicleGstRate: number;
@@ -163,7 +172,6 @@ export interface UserAccount {
   permissions: Record<ModuleKey, boolean>;
   status: 'active' | 'inactive';
   maxConcurrentLogins: number;
-  issuedPassword?: string;
   subscription?: AccountSubscription;
   isPlatformAdmin?: boolean;
   createdAt: number;
@@ -315,6 +323,7 @@ export type StockRemovalReason =
   | 'Damaged'
   | 'Missing'
   | 'Warranty Claim'
+  | 'Wrong Entry'
   | 'Other';
 
 export interface StockAdjustmentRecord extends BaseRecord {
@@ -533,6 +542,7 @@ export interface SaleInvoiceRecord extends BaseRecord {
   invoiceNumber: string;
   invoiceType: 'GST' | 'NON_GST';
   invoiceSeries?: InvoiceSeriesType;
+  customBillTypeName?: string;
   transactionType?: SaleTransactionType;
   invoiceNumberOverridden?: boolean;
   invoiceDate: string;
@@ -545,6 +555,8 @@ export interface SaleInvoiceRecord extends BaseRecord {
   isInterState: boolean;
   items: SaleLineItem[];
   sparesCombinedAmount?: number;
+  sparesGstInclusive?: boolean;
+  sparesGstRate?: number;
   sparesParticulars?: SparesParticularItem[];
   additionalParticulars?: string[];
   subtotal: number;
@@ -564,6 +576,7 @@ export interface SaleInvoiceRecord extends BaseRecord {
   balanceDue: number;
   creditedAmount?: number;
   status: 'Draft' | 'Finalized' | 'Cancelled' | 'Returned';
+  finalizedAt?: number;
   operationId: string;
   cancelReason?: string;
   cancelledAt?: number;

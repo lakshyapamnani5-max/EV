@@ -205,13 +205,51 @@ export function buildInvoiceDisplayBreakdown(invoice: SaleInvoiceRecord): {
   };
 }
 
+export interface InvoiceDocumentMeta {
+  isDraft: boolean;
+  isCancelledOrReturned: boolean;
+  showOfficialTaxSummary: boolean;
+  title: string;
+  draftBannerText?: string;
+  footerGeneratedNote: string;
+  paymentSummaryLabel: string;
+}
+
+export function getInvoiceDocumentMeta(invoice: SaleInvoiceRecord): InvoiceDocumentMeta {
+  const isDraft = invoice.status === 'Draft';
+  const isGst = invoice.invoiceType === 'GST';
+  const isCancelledOrReturned = invoice.status === 'Cancelled' || invoice.status === 'Returned';
+  return {
+    isDraft,
+    isCancelledOrReturned,
+    showOfficialTaxSummary: isGst && !isDraft,
+    title: isDraft
+      ? 'DRAFT — NOT A TAX INVOICE'
+      : invoice.customBillTypeName
+      ? `${invoice.customBillTypeName.toUpperCase()} — ${isGst ? 'TAX INVOICE' : 'BILL OF SUPPLY'}`
+      : isGst
+      ? 'TAX INVOICE'
+      : 'BILL OF SUPPLY',
+    draftBannerText: isDraft
+      ? 'PROVISIONAL DRAFT ONLY — NOT A TAX INVOICE. FINAL TAX DETAILS APPLY ONLY AFTER FINALIZATION.'
+      : isCancelledOrReturned
+      ? `${invoice.status.toUpperCase()} INVOICE`
+      : undefined,
+    footerGeneratedNote: isDraft
+      ? 'Draft Preview Only — Not a Tax Invoice'
+      : 'This is a Computer Generated Invoice',
+    paymentSummaryLabel: isDraft
+      ? `${invoice.paymentMethod || 'Pending'} (Draft — Uncollected)`
+      : invoice.paymentMethod || 'Cash',
+  };
+}
+
 /**
- * Generates and downloads an exact standard Indian GST Tax Invoice / Non-GST Bill of Supply
- * matching dealership Tally/Busy format with boxed layout, vertical grid lines, dynamic heights
- * preventing text overlap, optional Battery/Charger serials, mandatory Chassis/Motor/Controller,
- * Additional Particulars, and strict PII/KYC omission (never prints Aadhaar or PAN by default).
+ * Builds the jsPDF document for a GST Tax Invoice / Bill of Supply / Draft Estimate.
+ * Drafts are branded visibly as "DRAFT — NOT A TAX INVOICE" with official tax breakdown withheld until finalization.
+ * Strictly omits customer Aadhaar and PAN numbers by default.
  */
-export function downloadInvoicePDF(invoice: SaleInvoiceRecord, profile: BusinessProfile): void {
+export function buildInvoicePdfDocument(invoice: SaleInvoiceRecord, profile: BusinessProfile): jsPDF {
   const doc = new jsPDF({ unit: 'pt', format: 'a4', orientation: 'portrait' });
   const pageWidth = doc.internal.pageSize.getWidth(); // 595.28 pt
   const pageHeight = doc.internal.pageSize.getHeight(); // 841.89 pt
@@ -223,6 +261,7 @@ export function downloadInvoicePDF(invoice: SaleInvoiceRecord, profile: Business
 
   const isGst = invoice.invoiceType === 'GST';
   const isOwnerSeries = invoice.invoiceSeries === 'OWNER_NON_GST';
+  const docMeta = getInvoiceDocumentMeta(invoice);
   const sellerTitle = isOwnerSeries
     ? profile.proprietorName || profile.businessName || 'Proprietor'
     : profile.businessName || 'Smart Motors';
@@ -233,13 +272,21 @@ export function downloadInvoicePDF(invoice: SaleInvoiceRecord, profile: Business
   doc.setDrawColor(30, 30, 30);
   doc.setTextColor(20, 20, 20);
 
-  // 1. Centered Title
+  // 1. Centered Title (+ prominent Draft notice if not finalized)
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(11.5);
-  doc.text(isGst ? 'TAX INVOICE' : 'BILL OF SUPPLY', pageWidth / 2, 26, { align: 'center' });
+  if (docMeta.isDraft) {
+    doc.setTextColor(180, 60, 0);
+  }
+  doc.text(docMeta.title, pageWidth / 2, 22, { align: 'center' });
+  if (docMeta.draftBannerText) {
+    doc.setFontSize(6.4);
+    doc.text(docMeta.draftBannerText, pageWidth / 2, 30, { align: 'center' });
+  }
+  doc.setTextColor(20, 20, 20);
 
   // 2. Header Grid Box
-  const headerTopY = 32;
+  const headerTopY = docMeta.draftBannerText ? 36 : 32;
   const headerHeight = 152;
   const headerBottomY = headerTopY + headerHeight;
 
@@ -259,7 +306,7 @@ export function downloadInvoicePDF(invoice: SaleInvoiceRecord, profile: Business
     doc.text(line, leftX + 4, addrY);
     addrY += 7.5;
   }
-  if (isGst && profile.gstin) {
+  if (docMeta.showOfficialTaxSummary && profile.gstin) {
     doc.text(`GSTIN/UIN: ${profile.gstin}`, leftX + 4, headerTopY + 42);
   } else {
     doc.text(`Phone: ${profile.mobile || ''}`, leftX + 4, headerTopY + 42);
@@ -375,7 +422,7 @@ export function downloadInvoicePDF(invoice: SaleInvoiceRecord, profile: Business
   doc.setFont('helvetica', 'normal');
   doc.text('Mode/Terms of Payment', colPayMid + 4, r2Y + 7);
   doc.setFont('helvetica', 'bold');
-  doc.text(invoice.paymentMethod || 'Cash', colPayMid + 4, r2Y + 15);
+  doc.text(docMeta.paymentSummaryLabel, colPayMid + 4, r2Y + 15);
 
   const r3H = 25;
   const r3Y = r2Y + r2H;
@@ -603,8 +650,8 @@ export function downloadInvoicePDF(invoice: SaleInvoiceRecord, profile: Business
     curItemY += 4;
   }
 
-  // In-table GST rows (multi-rate support)
-  if (isGst && rateTaxRows.length > 0) {
+  // In-table GST rows (multi-rate support — shown only after invoice finalization)
+  if (docMeta.showOfficialTaxSummary && rateTaxRows.length > 0) {
     curItemY += 4;
     for (const rRow of rateTaxRows) {
       if (!invoice.isInterState) {
@@ -725,8 +772,8 @@ export function downloadInvoicePDF(invoice: SaleInvoiceRecord, profile: Business
 
   cursorY = wordsTopY + wordsH;
 
-  // 5. Multi-Rate HSN/SAC Tax Breakdown Table (only for GST invoices)
-  if (isGst && hsnRows.length > 0) {
+  // 5. Multi-Rate HSN/SAC Tax Breakdown Table (only for finalized GST invoices)
+  if (docMeta.showOfficialTaxSummary && hsnRows.length > 0) {
     const hsnTopY = cursorY;
     const h0 = col0;
     const h1 = h0 + 175;
@@ -934,9 +981,22 @@ export function downloadInvoicePDF(invoice: SaleInvoiceRecord, profile: Business
     footerTopY + footerH + 11,
     { align: 'center' }
   );
-  doc.text('This is a Computer Generated Invoice', pageWidth / 2, footerTopY + footerH + 19, {
+  doc.text(docMeta.footerGeneratedNote, pageWidth / 2, footerTopY + footerH + 19, {
     align: 'center',
   });
 
+  if (docMeta.isDraft) {
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(8);
+    doc.setTextColor(180, 60, 0);
+    doc.text('DRAFT — NOT A TAX INVOICE', leftX, 22);
+    doc.setTextColor(20, 20, 20);
+  }
+
+  return doc;
+}
+
+export function downloadInvoicePDF(invoice: SaleInvoiceRecord, profile: BusinessProfile): void {
+  const doc = buildInvoicePdfDocument(invoice, profile);
   doc.save(`${invoice.invoiceNumber.replace(/[/\\?%*:|"<>]/g, '-')}.pdf`);
 }

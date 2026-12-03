@@ -129,15 +129,21 @@ export function ReportsPage() {
   );
 
   const inRange = (d: string) => {
-    if (dateRange.from && d < dateRange.from) return false;
-    if (dateRange.to && d > dateRange.to) return false;
+    const day = (d || '').trim().slice(0, 10);
+    if (!day) return false;
+    if (dateRange.from && day < dateRange.from) return false;
+    if (dateRange.to && day > dateRange.to) return false;
     return true;
   };
 
   const reportData = useMemo(() => {
     if (!state) return null;
     const cashBank = getCashAndBankBalances(state);
-    const pnl = computeProfitAndLoss(state.journalEntries);
+    const pnlDateFilter =
+      dateRange.from || dateRange.to
+        ? { from: dateRange.from || undefined, to: dateRange.to || undefined }
+        : undefined;
+    const pnl = computeProfitAndLoss(state.journalEntries, pnlDateFilter);
     const balanceSheet = computeBalanceSheet(state.journalEntries);
     const trialBalance = computeTrialBalance(state.journalEntries);
     const stockVal = getStockValuation(state);

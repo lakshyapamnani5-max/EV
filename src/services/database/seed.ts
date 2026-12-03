@@ -113,6 +113,83 @@ export function createEmptyBusinessState(ownerEmail = 'admin@drona.in'): Busines
 }
 
 /**
+ * Creates a completely fresh, zeroed-out isolated dealership database state ("0000 in everything")
+ * for a newly provisioned customer owner account.
+ */
+export function createCustomerBusinessState(params: {
+  businessId: string;
+  dealershipName: string;
+  ownerUser: UserAccount;
+}): BusinessDatabaseState {
+  const now = Date.now();
+  const base = createEmptyBusinessState(params.ownerUser.email);
+  const isolatedOwner: UserAccount = {
+    ...params.ownerUser,
+    businessId: params.businessId,
+    branchId: DEFAULT_BRANCH_ID,
+    role: 'owner',
+    permissions: { ...ROLE_DEFAULT_PERMISSIONS.owner },
+    isPlatformAdmin: false,
+  };
+
+  return {
+    ...base,
+    profile: {
+      id: params.businessId,
+      businessName: params.dealershipName || params.ownerUser.name,
+      proprietorName: params.ownerUser.name,
+      address: '',
+      mobile: params.ownerUser.mobile || '',
+      email: params.ownerUser.email,
+      gstin: '',
+      state: 'Maharashtra',
+      stateCode: '27',
+      updatedAt: now,
+      updatedBy: isolatedOwner.uid,
+    },
+    branches: {
+      [DEFAULT_BRANCH_ID]: {
+        ...base.branches[DEFAULT_BRANCH_ID],
+        businessId: params.businessId,
+        contactNumber: params.ownerUser.mobile || '',
+        createdAt: now,
+        updatedAt: now,
+      },
+    },
+    users: {
+      [isolatedOwner.uid]: isolatedOwner,
+    },
+    vehicles: {},
+    spareParts: {},
+    stockLots: {},
+    stockMovements: {},
+    stockAdjustments: {},
+    parties: {},
+    customerKyc: {},
+    partyLedgers: {},
+    purchases: {},
+    sales: {},
+    creditNotes: {},
+    dealerAssignments: {},
+    payments: {},
+    journalEntries: {},
+    dailyClosings: {},
+    notifications: {},
+    auditLogs: {},
+    activeSessions: {},
+    subscriptionPaymentRequests: {},
+    indexes: {
+      chassisToVehicleId: {},
+      motorToVehicleId: {},
+      skuToSparePartId: {},
+      invoiceNumbers: {},
+      operationIds: {},
+    },
+    isDemoData: false,
+  };
+}
+
+/**
  * Returns clean empty business state with single admin user (no dummy data)
  */
 export function createDemoBusinessState(): BusinessDatabaseState {

@@ -18,6 +18,7 @@ export const STOCK_REMOVAL_REASONS = [
   'Damaged',
   'Missing',
   'Warranty Claim',
+  'Wrong Entry',
   'Other',
 ] as const;
 

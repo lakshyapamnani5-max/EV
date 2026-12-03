@@ -11,6 +11,8 @@ import {
   RotateCcw,
   UserPlus,
   Shield,
+  Edit3,
+  CheckCircle2,
 } from 'lucide-react';
 import { useErp } from '../../contexts/ErpContext';
 import { erpClient } from '../../services/database/client';
@@ -32,7 +34,11 @@ import {
   todayISO,
 } from '../../utils/format';
 import { calculateGstLine } from '../../utils/gst';
-import { buildInvoiceDisplayBreakdown, downloadInvoicePDF } from '../../utils/pdfInvoice';
+import {
+  buildInvoiceDisplayBreakdown,
+  downloadInvoicePDF,
+  getInvoiceDocumentMeta,
+} from '../../utils/pdfInvoice';
 import type {
   BusinessDatabaseState,
   InvoiceSeriesType,
@@ -78,6 +84,7 @@ export function BillingPage() {
   const [customerSearch, setCustomerSearch] = useState('');
   const [invoiceType, setInvoiceType] = useState<'GST' | 'NON_GST'>('GST');
   const [nonGstSubSeries, setNonGstSubSeries] = useState<'NON_GST' | 'OWNER_NON_GST'>('NON_GST');
+  const [customSeriesId, setCustomSeriesId] = useState('');
   const [transactionType, setTransactionType] = useState<SaleTransactionType>('REGULAR');
   const [customInvoiceNumber, setCustomInvoiceNumber] = useState('');
   const [invoiceDate, setInvoiceDate] = useState(todayISO());
@@ -115,6 +122,7 @@ export function BillingPage() {
   const [additionalParticulars, setAdditionalParticulars] = useState<string[]>(['', '', '']);
 
   const [submitting, setSubmitting] = useState(false);
+  const [editingDraftId, setEditingDraftId] = useState<string | null>(null);
   const activeOpIdRef = useRef<string>(generateId('op_inv'));
 
   // Quick Add Customer Modal
@@ -137,8 +145,13 @@ export function BillingPage() {
   } | null>(null);
   const [reverseReason, setReverseReason] = useState('');
 
-  const effectiveSeries: InvoiceSeriesType =
-    invoiceType === 'GST' ? 'GST' : nonGstSubSeries;
+  const customBillTypes = state?.settings.customBillTypes || [];
+  const activeCustomBillType = customBillTypes.find((bt) => bt.id === customSeriesId);
+  const effectiveSeries: InvoiceSeriesType = activeCustomBillType
+    ? activeCustomBillType.id
+    : invoiceType === 'GST'
+    ? 'GST'
+    : nonGstSubSeries;
 
   useEffect(() => {
     if (searchParams.get('new') === '1') {
@@ -153,7 +166,7 @@ export function BillingPage() {
 
   useEffect(() => {
     let active = true;
-    if (!state) return;
+    if (!state || editingDraftId) return;
     erpClient
       .getNextInvoiceNumber(effectiveSeries, state)
       .then((res) => {
@@ -168,11 +181,13 @@ export function BillingPage() {
       active = false;
     };
   }, [
+    editingDraftId,
     effectiveSeries,
     state?.settings.nextGstInvoiceNumber,
     state?.settings.nextNonGstInvoiceNumber,
     state?.settings.nextOwnerNonGstInvoiceNumber,
     state?.settings.seriesCounters,
+    state?.settings.customBillTypes,
   ]);
 
   const partiesForMode = useMemo(() => {
@@ -390,6 +405,14 @@ export function BillingPage() {
   const addBikeToCart = (vehicleId: string, dealerAssignmentId?: string, agreedPrice?: number) => {
     const v = state.vehicles[vehicleId];
     if (!v) return;
+    if (dealerAssignmentId) {
+      const assign = state.dealerAssignments?.[dealerAssignmentId];
+      if (assign && assign.commissionAmount > 0) {
+        setDealerCommission((prev) =>
+          String(round2(Number(prev || 0) + assign.commissionAmount))
+        );
+      }
+    }
     setCart((prev) => [
       ...prev,
       {
@@ -518,6 +541,192 @@ export function BillingPage() {
     }
   };
 
+  const resetPosForm = () => {
+    setEditingDraftId(null);
+    setCustomerId('');
+    setCustomerSearch('');
+    setInvoiceType('GST');
+    setNonGstSubSeries('NON_GST');
+    setCustomSeriesId('');
+    setTransactionType('REGULAR');
+    setCustomInvoiceNumber('');
+    setInvoiceDate(todayISO());
+    setPaymentMethod('Cash');
+    setPaidCash('0');
+    setPaidBank('0');
+    setDealerCommission('0');
+    setNotes('');
+    setCart([]);
+    setSparesCombinedAmount('');
+    setSparesGstRate('18');
+    setSparesGstInclusive(false);
+    setShowSparesParticulars(false);
+    setSparesParticulars([]);
+    setAdditionalParticulars(['', '', '']);
+    activeOpIdRef.current = generateId('op_inv');
+  };
+
+  const handleResumeDraft = (inv: SaleInvoiceRecord) => {
+    if (inv.status !== 'Draft') {
+      notify('error', 'Finalized or reversed invoices cannot be edited as drafts.');
+      return;
+    }
+    setEditingDraftId(inv.id);
+    setCustomerId(inv.customerId);
+    setCustomerSearch('');
+    setInvoiceType(inv.invoiceType);
+    const matchedCustom = (state?.settings.customBillTypes || []).find(
+      (bt) => bt.id === inv.invoiceSeries
+    );
+    setCustomSeriesId(matchedCustom ? matchedCustom.id : '');
+    setNonGstSubSeries(inv.invoiceSeries === 'OWNER_NON_GST' ? 'OWNER_NON_GST' : 'NON_GST');
+    setTransactionType(inv.transactionType || 'REGULAR');
+    setCustomInvoiceNumber(inv.invoiceNumberOverridden ? inv.invoiceNumber : '');
+    setInvoiceDate(inv.invoiceDate || todayISO());
+    setPaymentMethod(inv.paymentMethod || 'Cash');
+    setPaidCash(String(inv.paidCashAmount || 0));
+    setPaidBank(String(inv.paidBankAmount || 0));
+    setDealerCommission(String(inv.dealerCommission || 0));
+    setNotes(inv.notes || '');
+    setCart(
+      inv.items.map((line) => {
+        if (line.itemType === 'vehicle') {
+          const v = state?.vehicles[line.itemId];
+          return {
+            key: line.dealerAssignmentId ? `${line.itemId}::${line.dealerAssignmentId}` : line.itemId,
+            itemType: 'vehicle',
+            productCategory: 'Electric Vehicles',
+            itemId: line.itemId,
+            dealerAssignmentId: line.dealerAssignmentId,
+            name: line.name,
+            subLabel: `${line.skuOrChassis || v?.model || line.itemId} · ${line.gstRate}% GST`,
+            availableStock: 1,
+            quantity: 1,
+            unitPrice: line.unitPrice,
+            gstInclusive: Boolean(line.gstInclusive),
+            discount: line.discount || 0,
+            gstRate: line.gstRate,
+            chassisNumber: line.skuOrChassis || v?.chassisNumber || '',
+            motorNumber: line.motorNumber || v?.motorNumber || '',
+            controllerNumber: line.controllerNumber || v?.controllerNumber || '',
+            batterySerialNumber: line.batterySerialNumber || v?.batterySerialNumber || '',
+            chargerSerialNumber: line.chargerSerialNumber || v?.chargerSerialNumber || '',
+          };
+        }
+        const p = state?.spareParts[line.itemId];
+        const lot = line.lotId ? state?.stockLots?.[line.lotId] : undefined;
+        return {
+          key: line.dealerAssignmentId
+            ? `${line.itemId}::${line.dealerAssignmentId}`
+            : line.lotId
+            ? `${line.itemId}::${line.lotId}`
+            : line.itemId,
+          itemType: 'spare_part',
+          productCategory: line.productCategory || p?.productCategory || 'Spare Parts',
+          itemId: line.itemId,
+          lotId: line.lotId,
+          dealerAssignmentId: line.dealerAssignmentId,
+          name: line.name,
+          subLabel: `${line.skuOrChassis || p?.sku || ''}${
+            lot ? ` · Lot ${lot.purchaseNumber || lot.id.slice(-6)} (${lot.gstRate}% GST)` : ''
+          }`,
+          availableStock: lot ? lot.availableQty : p?.availableQty ?? line.quantity,
+          quantity: line.quantity,
+          unitPrice: line.unitPrice,
+          gstInclusive: Boolean(line.gstInclusive),
+          discount: line.discount || 0,
+          gstRate: line.gstRate,
+        };
+      })
+    );
+    if (inv.sparesParticulars && inv.sparesParticulars.length > 0) {
+      setShowSparesParticulars(true);
+      setSparesParticulars(inv.sparesParticulars);
+      setSparesCombinedAmount('');
+    } else {
+      setShowSparesParticulars(false);
+      setSparesParticulars([]);
+      setSparesCombinedAmount(inv.sparesCombinedAmount ? String(inv.sparesCombinedAmount) : '');
+    }
+    setSparesGstRate((String(inv.sparesGstRate || 18) === '5' ? '5' : '18') as '5' | '18');
+    setSparesGstInclusive(Boolean(inv.sparesGstInclusive));
+    const savedAdd = inv.additionalParticulars || [];
+    setAdditionalParticulars(
+      savedAdd.length >= 3 ? savedAdd : [...savedAdd, ...Array(3 - savedAdd.length).fill('')]
+    );
+    activeOpIdRef.current = generateId('op_inv');
+    setView('new');
+  };
+
+  const handleQuickFinalizeDraft = async (inv: SaleInvoiceRecord) => {
+    if (inv.status !== 'Draft') {
+      notify('error', 'Only Draft invoices can be finalized.');
+      return;
+    }
+    for (const item of inv.items) {
+      if (item.itemType === 'vehicle') {
+        const v = state?.vehicles[item.itemId];
+        const ch = item.skuOrChassis || v?.chassisNumber;
+        const mo = item.motorNumber || v?.motorNumber;
+        const co = item.controllerNumber || v?.controllerNumber;
+        if (!ch?.trim() || !mo?.trim() || !co?.trim()) {
+          notify(
+            'error',
+            `Mandatory vehicle numbers (Chassis, Motor, Controller) missing on ${item.name}. Opening draft for editing.`
+          );
+          handleResumeDraft(inv);
+          return;
+        }
+      }
+    }
+    setSubmitting(true);
+    try {
+      const res = (await erpClient.createSale({
+        operationId: generateId('op_fin'),
+        draftId: inv.id,
+        customerId: inv.customerId,
+        invoiceType: inv.invoiceType,
+        invoiceSeries: inv.invoiceSeries,
+        transactionType: inv.transactionType,
+        customInvoiceNumber: inv.invoiceNumberOverridden ? inv.invoiceNumber : undefined,
+        invoiceDate: inv.invoiceDate,
+        paymentMethod: inv.paymentMethod,
+        paidCashAmount: inv.paidCashAmount,
+        paidBankAmount: inv.paidBankAmount,
+        dealerCommission: inv.dealerCommission || 0,
+        status: 'Finalized',
+        additionalParticulars: inv.additionalParticulars,
+        sparesCombinedAmount: inv.sparesParticulars?.length ? undefined : inv.sparesCombinedAmount,
+        sparesGstRate: inv.sparesGstRate,
+        sparesGstInclusive: inv.sparesGstInclusive,
+        sparesParticulars: inv.sparesParticulars,
+        notes: inv.notes,
+        items: inv.items.map((it) => ({
+          itemType: it.itemType,
+          itemId: it.itemId,
+          lotId: it.lotId,
+          dealerAssignmentId: it.dealerAssignmentId,
+          quantity: it.quantity,
+          unitPrice: it.unitPrice,
+          gstInclusive: it.gstInclusive,
+          discount: it.discount,
+          chassisNumber: it.itemType === 'vehicle' ? it.skuOrChassis : undefined,
+          motorNumber: it.motorNumber,
+          controllerNumber: it.controllerNumber,
+          batterySerialNumber: it.batterySerialNumber,
+          chargerSerialNumber: it.chargerSerialNumber,
+        })),
+      })) as { invoice?: SaleInvoiceRecord; state?: BusinessDatabaseState };
+      if (res.state) setStateDirectly(res.state);
+      notify('success', `Draft finalized as ${res.invoice?.invoiceNumber || ''} — stock, ledger & accounts updated.`);
+      if (res.invoice) setPreviewInvoice(res.invoice);
+    } catch (err) {
+      notify('error', (err as Error).message);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   const handleSubmitInvoice = async (status: 'Draft' | 'Finalized') => {
     if (!customerId) {
       notify(
@@ -569,6 +778,7 @@ export function BillingPage() {
 
       const res = (await erpClient.createSale({
         operationId: activeOpIdRef.current,
+        draftId: editingDraftId || undefined,
         customerId,
         invoiceType,
         invoiceSeries: effectiveSeries,
@@ -623,17 +833,11 @@ export function BillingPage() {
         'success',
         status === 'Finalized'
           ? `Invoice ${res.invoice?.invoiceNumber || ''} finalized — stock, ledger & accounts updated.`
+          : editingDraftId
+          ? `Draft ${res.invoice?.invoiceNumber || ''} updated.`
           : 'Draft invoice saved.'
       );
-      setCart([]);
-      setPaidCash('0');
-      setPaidBank('0');
-      setDealerCommission('0');
-      setSparesCombinedAmount('');
-      setSparesParticulars([]);
-      setShowSparesParticulars(false);
-      setAdditionalParticulars(['', '', '']);
-      setNotes('');
+      resetPosForm();
       setView('list');
       if (res.invoice && status === 'Finalized') {
         setPreviewInvoice(res.invoice);
@@ -677,10 +881,17 @@ export function BillingPage() {
       <div className="flex flex-wrap items-center justify-between gap-3 no-print">
         <SegmentedTabs
           value={view}
-          onChange={setView}
+          onChange={(nextView) => {
+            if (nextView === 'list') {
+              setEditingDraftId(null);
+            } else if (nextView === 'new' && !editingDraftId) {
+              resetPosForm();
+            }
+            setView(nextView);
+          }}
           tabs={[
             { id: 'list', label: 'All Invoices', count: invoices.length },
-            { id: 'new', label: 'POS New Invoice' },
+            { id: 'new', label: editingDraftId ? 'Edit Draft Invoice' : 'POS New Invoice' },
           ]}
         />
 
@@ -695,7 +906,12 @@ export function BillingPage() {
                 className="pl-9"
               />
             </div>
-            <Button onClick={() => setView('new')}>
+            <Button
+              onClick={() => {
+                resetPosForm();
+                setView('new');
+              }}
+            >
               <Plus className="h-4 w-4" />
               <span>New Invoice</span>
             </Button>
@@ -746,7 +962,9 @@ export function BillingPage() {
                             'EV Spares / Accessories'}
                         </p>
                         <p className="text-[11px] text-[#737373]">
-                          {inv.invoiceSeries === 'OWNER_NON_GST'
+                          {inv.customBillTypeName
+                            ? `${inv.customBillTypeName} (${inv.invoiceType})`
+                            : inv.invoiceSeries === 'OWNER_NON_GST'
                             ? 'Owner Non-GST'
                             : inv.invoiceType}{' '}
                           {inv.transactionType === 'DEALER_APPROVAL' ? '· Dealer' : ''} ·{' '}
@@ -757,17 +975,92 @@ export function BillingPage() {
                         {formatINR(inv.grandTotal)}
                       </td>
                       <td className="py-3.5 px-4 text-right num-cell font-medium">
-                        {inv.balanceDue > 0.01 ? (
+                        {inv.status === 'Cancelled' || inv.status === 'Returned' ? (
+                          <span className="text-xs text-[#737373]">Reversed</span>
+                        ) : inv.status === 'Draft' ? (
+                          <div className="space-y-0.5">
+                            <span className="text-[#D97706] block">
+                              {formatINR(
+                                Math.max(
+                                  0,
+                                  round2(
+                                    inv.grandTotal -
+                                      (inv.dealerCommission || 0) -
+                                      (inv.paidTotal || 0)
+                                  )
+                                )
+                              )}
+                            </span>
+                            <span className="text-[10px] font-normal text-[#737373] block">
+                              {(inv.paidTotal || 0) <= 0.01
+                                ? 'Unpaid (₹0 paid)'
+                                : `Adv: ${formatINR(inv.paidTotal)}`}
+                            </span>
+                          </div>
+                        ) : inv.balanceDue > 0.01 ? (
                           <span className="text-[#D97706]">{formatINR(inv.balanceDue)}</span>
-                        ) : (
+                        ) : (inv.paidTotal || 0) > 0.01 ||
+                          round2(inv.grandTotal - (inv.dealerCommission || 0)) <= 0.01 ? (
                           <span className="text-[#16A34A]">Paid</span>
+                        ) : (
+                          <span className="text-[#D97706]">
+                            {formatINR(round2(inv.grandTotal - (inv.dealerCommission || 0)))}
+                          </span>
                         )}
                       </td>
                       <td className="py-3.5 px-4 text-xs font-medium text-[#525252]">
-                        {inv.status}
+                        <div className="space-y-0.5">
+                          <span
+                            className={
+                              inv.status === 'Draft'
+                                ? 'inline-flex items-center px-2 py-0.5 rounded bg-[#FFF7ED] text-[#C2410C] border border-[#FED7AA] text-[11px] font-semibold'
+                                : inv.status === 'Finalized'
+                                ? 'inline-flex items-center px-2 py-0.5 rounded bg-[#F0FDF4] text-[#15803D] text-[11px] font-semibold'
+                                : 'inline-flex items-center px-2 py-0.5 rounded bg-[#FEF2F2] text-[#B91C1C] text-[11px] font-semibold'
+                            }
+                          >
+                            {inv.status}
+                          </span>
+                          <span className="block text-[10px] text-[#737373]">
+                            {inv.status === 'Draft'
+                              ? (inv.paidTotal || 0) > 0.01
+                                ? 'Partial Recorded'
+                                : 'Unpaid Draft'
+                              : inv.status === 'Finalized'
+                              ? inv.balanceDue > 0.01
+                                ? (inv.paidTotal || 0) > 0.01
+                                  ? 'Partially Paid'
+                                  : 'Unpaid / Credit'
+                                : 'Paid'
+                              : inv.status}
+                          </span>
+                        </div>
                       </td>
                       <td className="py-3.5 px-5 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-1">
+                          {inv.status === 'Draft' && (
+                            <>
+                              <Button
+                                variant="secondary"
+                                size="sm"
+                                onClick={() => handleResumeDraft(inv)}
+                                title="Edit / Resume Draft"
+                              >
+                                <Edit3 className="h-3.5 w-3.5" />
+                                <span>Edit</span>
+                              </Button>
+                              <Button
+                                variant="default"
+                                size="sm"
+                                disabled={submitting}
+                                onClick={() => handleQuickFinalizeDraft(inv)}
+                                title="Finalize Draft"
+                              >
+                                <CheckCircle2 className="h-3.5 w-3.5" />
+                                <span>Finalize</span>
+                              </Button>
+                            </>
+                          )}
                           <Button
                             variant="ghost"
                             size="sm"
@@ -817,7 +1110,24 @@ export function BillingPage() {
 
       {/* POS New Invoice Builder */}
       {view === 'new' && (
-        <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
+        <div className="space-y-4">
+          {editingDraftId && (
+            <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 rounded-xl bg-[#FFF7ED] border border-[#FED7AA] text-xs text-[#9A3412]">
+              <span>
+                <strong>Editing Draft:</strong> {state.sales[editingDraftId]?.invoiceNumber || editingDraftId} —
+                Saving updates this draft in place without consuming a finalized invoice number.
+              </span>
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                onClick={resetPosForm}
+              >
+                Cancel Edit (Start Blank)
+              </Button>
+            </div>
+          )}
+          <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
           {/* Left 7 Columns: Customer, Product Picker & Spares */}
           <div className="xl:col-span-7 space-y-5">
             {/* Step 1: Invoice Type, Series, Transaction Type & Customer */}
@@ -837,18 +1147,36 @@ export function BillingPage() {
                     ]}
                   />
                   <SegmentedTabs
-                    value={invoiceType}
-                    onChange={setInvoiceType}
+                    value={activeCustomBillType ? activeCustomBillType.id : invoiceType}
+                    onChange={(val) => {
+                      if (val === 'GST') {
+                        setCustomSeriesId('');
+                        setInvoiceType('GST');
+                      } else if (val === 'NON_GST') {
+                        setCustomSeriesId('');
+                        setInvoiceType('NON_GST');
+                      } else {
+                        const chosen = customBillTypes.find((bt) => bt.id === val);
+                        if (chosen) {
+                          setCustomSeriesId(chosen.id);
+                          setInvoiceType(chosen.isGst ? 'GST' : 'NON_GST');
+                        }
+                      }
+                    }}
                     tabs={[
                       { id: 'GST', label: 'GST Tax Invoice' },
                       { id: 'NON_GST', label: 'Non-GST Bill' },
+                      ...customBillTypes.map((bt) => ({
+                        id: bt.id,
+                        label: `${bt.name} (${bt.isGst ? 'GST' : 'Non-GST'})`,
+                      })),
                     ]}
                   />
                 </div>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                {invoiceType === 'NON_GST' && (
+                {!activeCustomBillType && invoiceType === 'NON_GST' && (
                   <div>
                     <Label htmlFor="pos-series">Non-GST Billing Series</Label>
                     <Select
@@ -1694,7 +2022,11 @@ export function BillingPage() {
                 disabled={submitting}
                 onClick={() => handleSubmitInvoice('Finalized')}
               >
-                {submitting ? 'Finalizing...' : 'Finalize & Print Invoice'}
+                {submitting
+                  ? 'Finalizing...'
+                  : editingDraftId
+                  ? 'Finalize Draft & Print Invoice'
+                  : 'Finalize & Print Invoice'}
               </Button>
               <Button
                 type="button"
@@ -1702,10 +2034,11 @@ export function BillingPage() {
                 disabled={submitting}
                 onClick={() => handleSubmitInvoice('Draft')}
               >
-                Save as Draft
+                {editingDraftId ? 'Update Draft' : 'Save as Draft'}
               </Button>
             </div>
           </Card>
+        </div>
         </div>
       )}
 
@@ -1805,6 +2138,7 @@ export function BillingPage() {
         {previewInvoice && (() => {
           const isGst = previewInvoice.invoiceType === 'GST';
           const isOwnerSeries = previewInvoice.invoiceSeries === 'OWNER_NON_GST';
+          const docMeta = getInvoiceDocumentMeta(previewInvoice);
           const sellerTitle = isOwnerSeries
             ? state.profile.proprietorName || state.profile.businessName || 'Proprietor'
             : state.profile.businessName || 'Smart Motors';
@@ -1824,24 +2158,62 @@ export function BillingPage() {
 
           return (
             <div className="space-y-4">
+              {docMeta.draftBannerText && (
+                <div className="px-3 py-2 rounded-lg bg-[#FFF7ED] border border-[#F57C00] text-xs font-semibold text-[#9A3412] text-center">
+                  {docMeta.draftBannerText}
+                </div>
+              )}
+
               <div className="flex justify-end gap-2 no-print">
+                {docMeta.isDraft && (
+                  <>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => {
+                        const target = previewInvoice;
+                        setPreviewInvoice(null);
+                        handleResumeDraft(target);
+                      }}
+                    >
+                      <Edit3 className="h-4 w-4" />
+                      <span>Edit Draft</span>
+                    </Button>
+                    <Button
+                      size="sm"
+                      disabled={submitting}
+                      onClick={() => {
+                        const target = previewInvoice;
+                        setPreviewInvoice(null);
+                        handleQuickFinalizeDraft(target);
+                      }}
+                    >
+                      <CheckCircle2 className="h-4 w-4" />
+                      <span>Finalize Draft</span>
+                    </Button>
+                  </>
+                )}
                 <Button
                   variant="secondary"
                   size="sm"
                   onClick={() => downloadInvoicePDF(previewInvoice, state.profile)}
                 >
                   <Download className="h-4 w-4" />
-                  <span>Download PDF</span>
+                  <span>{docMeta.isDraft ? 'Download Draft PDF' : 'Download PDF'}</span>
                 </Button>
                 <Button size="sm" onClick={() => window.print()}>
                   <Printer className="h-4 w-4" />
-                  <span>Print Invoice</span>
+                  <span>{docMeta.isDraft ? 'Print Draft' : 'Print Invoice'}</span>
                 </Button>
               </div>
 
               <div className="print-invoice-sheet bg-white text-black font-sans leading-tight text-[11px] p-2">
-                <div className="text-center font-bold text-xs tracking-wider mb-1">
-                  {isGst ? 'TAX INVOICE' : 'BILL OF SUPPLY'}
+                <div
+                  className={`text-center font-bold text-xs tracking-wider mb-1 ${
+                    docMeta.isDraft ? 'text-[#C2410C]' : ''
+                  }`}
+                >
+                  {docMeta.title}
                 </div>
 
                 <div className="border border-black">
@@ -1853,7 +2225,7 @@ export function BillingPage() {
                         <div className="text-[10px] text-neutral-800 whitespace-pre-line mt-0.5">
                           {state.profile.address}
                         </div>
-                        {isGst && state.profile.gstin ? (
+                        {docMeta.showOfficialTaxSummary && state.profile.gstin ? (
                           <div className="text-[10px] mt-1 font-mono">
                             GSTIN/UIN: <span className="font-bold">{state.profile.gstin}</span>
                           </div>
@@ -1928,7 +2300,7 @@ export function BillingPage() {
                         <div className="w-1/2 p-1 flex flex-col justify-between">
                           <span className="text-[9px] text-neutral-600">Mode/Terms of Payment</span>
                           <span className="font-bold text-[10px]">
-                            {previewInvoice.paymentMethod}
+                            {docMeta.paymentSummaryLabel}
                           </span>
                         </div>
                       </div>
@@ -2118,7 +2490,7 @@ export function BillingPage() {
                         </tr>
                       )}
 
-                      {isGst &&
+                      {docMeta.showOfficialTaxSummary &&
                         rateTaxRows.map((rRow) =>
                           !previewInvoice.isInterState ? (
                             <React.Fragment key={`rate-${rRow.gstRate}`}>
@@ -2215,8 +2587,8 @@ export function BillingPage() {
                     <div className="text-[9px] italic font-medium">E. &amp; O.E</div>
                   </div>
 
-                  {/* Multi-Rate HSN/SAC Tax Summary Table */}
-                  {isGst && hsnRows.length > 0 && (
+                  {/* Multi-Rate HSN/SAC Tax Summary Table (shown only after finalization) */}
+                  {docMeta.showOfficialTaxSummary && hsnRows.length > 0 && (
                     <>
                       <table className="w-full border-t border-black border-collapse text-[9.5px] table-fixed">
                         <thead>
@@ -2375,7 +2747,7 @@ export function BillingPage() {
                     {state.profile.state ? state.profile.state.toUpperCase() : 'MAHARASHTRA'}{' '}
                     JURISDICTION
                   </div>
-                  <div>This is a Computer Generated Invoice</div>
+                  <div>{docMeta.footerGeneratedNote}</div>
                 </div>
               </div>
             </div>

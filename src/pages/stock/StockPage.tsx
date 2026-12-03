@@ -626,7 +626,7 @@ export function StockPage() {
             { id: 'bikes', label: 'EV Bikes', count: Object.keys(state.vehicles || {}).length },
             { id: 'lots', label: 'Purchase Lots (GST)', count: Object.keys(state.stockLots || {}).length },
             { id: 'dealer_stock', label: 'Dealer Stock', count: dealerAssignments.filter((d) => d.remainingQuantity > 0).length },
-            { id: 'movements', label: 'Movements & Removals', count: adjustments.length },
+            { id: 'movements', label: 'Movements & Removals', count: movements.length + adjustments.length },
           ]}
         />
 
@@ -1161,6 +1161,14 @@ export function StockPage() {
           )}
 
           <Card className="overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-[#E5E7EB] flex items-center justify-between">
+              <h3 className="font-display text-sm font-semibold text-[#171717]">
+                Stock Movements Ledger ({movements.length})
+              </h3>
+              <span className="text-xs text-[#737373]">
+                {adjustments.length} manual removal(s) · {movements.length} movement(s)
+              </span>
+            </div>
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse">
                 <thead>

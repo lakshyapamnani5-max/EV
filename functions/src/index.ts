@@ -220,8 +220,31 @@ export const finalizeSaleInvoice = onCall(
       const { invoice } = request.data || {};
       if (!invoice || !invoice.id) return currentData;
 
-      // Enforce mandatory vehicle identification numbers server-side
+      currentData.sales = currentData.sales || {};
+      currentData.indexes = currentData.indexes || {};
+      currentData.indexes.invoiceNumbers = currentData.indexes.invoiceNumbers || {};
+      currentData.indexes.operationIds = currentData.indexes.operationIds || {};
+
+      // Lock finalized or reversed invoices against draft overwrites or duplicate finalization
+      const existingInv = currentData.sales[invoice.id];
+      if (existingInv && existingInv.status !== 'Draft') {
+        throw new HttpsError(
+          'failed-precondition',
+          `Invoice ${existingInv.invoiceNumber || invoice.id} is already ${existingInv.status} and locked.`
+        );
+      }
+
       if (invoice.status === 'Finalized') {
+        const normNo = normalizeId(invoice.invoiceNumber || '');
+        const existingOwner = currentData.indexes.invoiceNumbers[normNo];
+        if (!normNo || (existingOwner && existingOwner !== invoice.id && existingOwner !== 'RESERVED')) {
+          throw new HttpsError(
+            'already-exists',
+            `Duplicate invoice number rejected: ${invoice.invoiceNumber}`
+          );
+        }
+
+        // Enforce mandatory vehicle identification numbers and stock ownership server-side
         for (const item of invoice.items || []) {
           if (item.itemType === 'vehicle') {
             if (!item.skuOrChassis || !item.motorNumber || !item.controllerNumber) {
@@ -230,16 +253,25 @@ export const finalizeSaleInvoice = onCall(
                 'Chassis Number, Motor Number, and Controller Number are mandatory for EV vehicle sale.'
               );
             }
+            const veh = currentData.vehicles?.[item.itemId];
+            if (veh) {
+              if (veh.status === 'Sold') {
+                throw new HttpsError('failed-precondition', 'Vehicle is already Sold.');
+              }
+              if (invoice.transactionType === 'DEALER_APPROVAL') {
+                if (veh.status !== 'With Dealer' || veh.assignedDealerId !== invoice.customerId) {
+                  throw new HttpsError('failed-precondition', 'Vehicle is not assigned to the selected dealer.');
+                }
+              } else if (veh.status === 'With Dealer') {
+                throw new HttpsError('failed-precondition', 'Vehicle held by dealer cannot be sold on a regular invoice.');
+              }
+            }
           }
         }
+        currentData.indexes.invoiceNumbers[normNo] = invoice.id;
       }
 
-      currentData.sales = currentData.sales || {};
       currentData.sales[invoice.id] = invoice;
-      currentData.indexes = currentData.indexes || {};
-      currentData.indexes.invoiceNumbers = currentData.indexes.invoiceNumbers || {};
-      currentData.indexes.invoiceNumbers[normalizeId(invoice.invoiceNumber)] = invoice.id;
-      currentData.indexes.operationIds = currentData.indexes.operationIds || {};
       currentData.indexes.operationIds[operationId] = {
         status: 'COMMITTED',
         resultId: invoice.id,

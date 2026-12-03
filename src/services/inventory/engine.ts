@@ -770,6 +770,37 @@ export function adjustSparePartDamage(
   return part;
 }
 
+function computeOpeningEquityReversalForRemovedItem(
+  state: BusinessDatabaseState,
+  itemId: string,
+  lossValue: number
+): number {
+  if (lossValue <= 0) return 0;
+  let openingCredit = 0;
+  for (const je of Object.values(state.journalEntries || {})) {
+    if (je.sourceType === 'OPENING' && je.sourceId === itemId) {
+      for (const line of je.lines) {
+        if (line.accountCode === '3003') {
+          openingCredit = round2(openingCredit + (line.credit || 0) - (line.debit || 0));
+        }
+      }
+    }
+  }
+  if (openingCredit <= 0) return 0;
+  let alreadyReversed = 0;
+  for (const adj of Object.values(state.stockAdjustments || {})) {
+    if (adj.itemId === itemId && adj.journalEntryId && state.journalEntries[adj.journalEntryId]) {
+      for (const line of state.journalEntries[adj.journalEntryId].lines) {
+        if (line.accountCode === '3003') {
+          alreadyReversed = round2(alreadyReversed + (line.debit || 0) - (line.credit || 0));
+        }
+      }
+    }
+  }
+  const remainingOpening = round2(Math.max(0, openingCredit - alreadyReversed));
+  return round2(Math.min(lossValue, remainingOpening));
+}
+
 /**
  * Protected Stock Removal (Requirement #7):
  * Never deletes stock records or historical purchases.
@@ -865,6 +896,12 @@ export function removeStockWithAuthorization(
 
     let journalEntryId: string | undefined;
     if (lossValue > 0) {
+      const openingReversal = computeOpeningEquityReversalForRemovedItem(state, veh.id, lossValue);
+      const shrinkageLoss = round2(Math.max(0, lossValue - openingReversal));
+      const lines = [];
+      if (openingReversal > 0) lines.push(buildJournalLine('3003', openingReversal, 0));
+      if (shrinkageLoss > 0) lines.push(buildJournalLine('5710', shrinkageLoss, 0));
+      lines.push(buildJournalLine('1100', 0, lossValue));
       const je = createBalancedJournalEntry({
         businessId: state.profile.id,
         branchId: input.branchId,
@@ -872,10 +909,7 @@ export function removeStockWithAuthorization(
         sourceType: 'STOCK_ADJUSTMENT',
         sourceId: adjId,
         narration: `Owner-Authorized EV Stock Removal (${input.reason}): ${veh.brand} ${veh.model} (${veh.chassisNumber || veh.id})`,
-        lines: [
-          buildJournalLine('5710', lossValue, 0),
-          buildJournalLine('1100', 0, lossValue),
-        ],
+        lines,
         actorUid: actor.uid,
         operationId: input.operationId,
       });
@@ -975,6 +1009,12 @@ export function removeStockWithAuthorization(
 
   let journalEntryId: string | undefined;
   if (lossValue > 0) {
+    const openingReversal = computeOpeningEquityReversalForRemovedItem(state, part.id, lossValue);
+    const shrinkageLoss = round2(Math.max(0, lossValue - openingReversal));
+    const lines = [];
+    if (openingReversal > 0) lines.push(buildJournalLine('3003', openingReversal, 0));
+    if (shrinkageLoss > 0) lines.push(buildJournalLine('5710', shrinkageLoss, 0));
+    lines.push(buildJournalLine('1110', 0, lossValue));
     const je = createBalancedJournalEntry({
       businessId: state.profile.id,
       branchId: input.branchId,
@@ -982,10 +1022,7 @@ export function removeStockWithAuthorization(
       sourceType: 'STOCK_ADJUSTMENT',
       sourceId: adjId,
       narration: `Owner-Authorized Stock Removal (${input.reason}): ${part.name} (-${qty}) - ${input.description.trim()}`,
-      lines: [
-        buildJournalLine('5710', lossValue, 0),
-        buildJournalLine('1110', 0, lossValue),
-      ],
+      lines,
       actorUid: actor.uid,
       operationId: input.operationId,
     });
@@ -1063,10 +1100,32 @@ export function getStockValuation(state: BusinessDatabaseState): {
   const dealerEvValue = round2(dealerBikes.reduce((s, v) => s + v.totalCost, 0));
 
   const parts = Object.values(state.spareParts || {}).filter((p) => p.status === 'active');
+  const lotsByPart = new Map<string, StockLotRecord[]>();
+  for (const lot of Object.values(state.stockLots || {})) {
+    const arr = lotsByPart.get(lot.itemId) || [];
+    arr.push(lot);
+    lotsByPart.set(lot.itemId, arr);
+  }
+
   const sparePartsUnits = round2(parts.reduce((s, p) => s + p.availableQty, 0));
   const sparePartsWithDealerUnits = round2(parts.reduce((s, p) => s + (p.withDealerQty || 0), 0));
-  const sparePartsValue = round2(parts.reduce((s, p) => s + p.availableQty * p.purchasePrice, 0));
-  const dealerPartsValue = round2(parts.reduce((s, p) => s + (p.withDealerQty || 0) * p.purchasePrice, 0));
+
+  let sparePartsValue = 0;
+  let dealerPartsValue = 0;
+  for (const p of parts) {
+    const pLots = lotsByPart.get(p.id);
+    if (pLots && pLots.length > 0) {
+      sparePartsValue = round2(
+        sparePartsValue + pLots.reduce((sum, l) => sum + round2(l.availableQty * l.purchasePrice), 0)
+      );
+      dealerPartsValue = round2(
+        dealerPartsValue + pLots.reduce((sum, l) => sum + round2(l.withDealerQty * l.purchasePrice), 0)
+      );
+    } else {
+      sparePartsValue = round2(sparePartsValue + round2(p.availableQty * p.purchasePrice));
+      dealerPartsValue = round2(dealerPartsValue + round2((p.withDealerQty || 0) * p.purchasePrice));
+    }
+  }
   const lowStockParts = parts.filter((p) => p.availableQty <= p.minStock);
 
   const dealerInventoryValue = round2(dealerEvValue + dealerPartsValue);

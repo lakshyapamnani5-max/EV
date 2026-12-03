@@ -3,10 +3,8 @@ import { useNavigate } from 'react-router-dom';
 import {
   ArrowLeft,
   Calendar,
-  Check,
   CheckCircle2,
   Clock,
-  Copy,
   CreditCard,
   Eye,
   EyeOff,
@@ -14,6 +12,7 @@ import {
   KeyRound,
   LogIn,
   LogOut,
+  Mail,
   MonitorSmartphone,
   Pencil,
   Plus,
@@ -147,10 +146,9 @@ export function AdminPortalPage() {
   const [impersonatingUid, setImpersonatingUid] = useState<string | null>(null);
   const [highlightUid, setHighlightUid] = useState<string | null>(null);
 
-  // Password visibility & copy feedback per account card + form
+  // Password visibility toggle for form password input & reset link feedback
   const [showFormPassword, setShowFormPassword] = useState(false);
-  const [revealedPasswords, setRevealedPasswords] = useState<Record<string, boolean>>({});
-  const [copiedUid, setCopiedUid] = useState<string | null>(null);
+  const [resetSentUid, setResetSentUid] = useState<string | null>(null);
 
   // Single-Screen Inline Provision / Edit Form
   const [editingAccount, setEditingAccount] = useState<UserAccount | null>(null);
@@ -573,15 +571,14 @@ export function AdminPortalPage() {
     }
   };
 
-  const handleCopyPassword = async (acc: UserAccount) => {
-    if (!acc.issuedPassword) return;
+  const handleSendPasswordReset = async (acc: UserAccount) => {
     try {
-      await navigator.clipboard.writeText(acc.issuedPassword);
-      setCopiedUid(acc.uid);
-      notify('info', `Password copied for ${acc.email}.`);
-      setTimeout(() => setCopiedUid((prev) => (prev === acc.uid ? null : prev)), 2000);
-    } catch {
-      notify('error', 'Unable to copy password to clipboard.');
+      const res = await erpClient.requestPasswordReset(acc.email);
+      setResetSentUid(acc.uid);
+      notify('success', res.message || `Password reset instructions triggered for ${acc.email}.`);
+      setTimeout(() => setResetSentUid((prev) => (prev === acc.uid ? null : prev)), 3000);
+    } catch (err) {
+      notify('error', (err as Error).message);
     }
   };
 
@@ -1420,7 +1417,6 @@ export function AdminPortalPage() {
                   const isEditingThis = editingAccount?.uid === acc.uid;
                   const isSelected = isEditingThis || highlightUid === acc.uid;
                   const isPaying = paymentUid === acc.uid;
-                  const isPasswordVisible = Boolean(revealedPasswords[acc.uid]);
                   const cardPlans = resolveSubscriptionPlanPrices(sub);
 
                   const statusColor =
@@ -1466,66 +1462,29 @@ export function AdminPortalPage() {
                           </p>
                           <p className="text-xs font-mono text-[#737373]">{acc.email}</p>
 
-                          {/* Admin Show/Hide Password Row */}
+                          {/* Secure Password Management Row (never stores or displays plain-text passwords) */}
                           {!acc.isPlatformAdmin && (
                             <div className="flex flex-wrap items-center gap-2 pt-1 text-xs">
                               <KeyRound className="h-3.5 w-3.5 text-[#737373]" />
                               <span className="text-[#737373]">Password:</span>
-                              {acc.issuedPassword ? (
-                                <>
-                                  <span className="font-mono font-medium text-[#171717]">
-                                    {isPasswordVisible ? acc.issuedPassword : '••••••••'}
-                                  </span>
-                                  <button
-                                    type="button"
-                                    aria-label={
-                                      isPasswordVisible
-                                        ? `Hide password for ${acc.email}`
-                                        : `Show password for ${acc.email}`
-                                    }
-                                    onClick={() =>
-                                      setRevealedPasswords((prev) => ({
-                                        ...prev,
-                                        [acc.uid]: !prev[acc.uid],
-                                      }))
-                                    }
-                                    className="inline-flex items-center gap-1 text-[11px] font-medium text-[#F57C00] hover:underline cursor-pointer"
-                                  >
-                                    {isPasswordVisible ? (
-                                      <>
-                                        <EyeOff className="h-3 w-3" />
-                                        <span>Hide</span>
-                                      </>
-                                    ) : (
-                                      <>
-                                        <Eye className="h-3 w-3" />
-                                        <span>Show Password</span>
-                                      </>
-                                    )}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    aria-label={`Copy password for ${acc.email}`}
-                                    onClick={() => handleCopyPassword(acc)}
-                                    className="inline-flex items-center gap-1 text-[11px] text-[#525252] hover:text-[#171717] cursor-pointer"
-                                  >
-                                    {copiedUid === acc.uid ? (
-                                      <Check className="h-3 w-3 text-[#16A34A]" />
-                                    ) : (
-                                      <Copy className="h-3 w-3" />
-                                    )}
-                                    <span>{copiedUid === acc.uid ? 'Copied' : 'Copy'}</span>
-                                  </button>
-                                </>
-                              ) : (
-                                <button
-                                  type="button"
-                                  onClick={() => loadAccountIntoEditor(acc)}
-                                  className="text-[11px] text-[#737373] hover:text-[#F57C00] hover:underline cursor-pointer"
-                                >
-                                  Not stored — click Edit to set password
-                                </button>
-                              )}
+                              <span className="font-mono text-[#525252]">•••••••• (Protected)</span>
+                              <button
+                                type="button"
+                                onClick={() => handleSendPasswordReset(acc)}
+                                className="inline-flex items-center gap-1 text-[11px] font-medium text-[#F57C00] hover:underline cursor-pointer"
+                              >
+                                <Mail className="h-3 w-3" />
+                                <span>
+                                  {resetSentUid === acc.uid ? 'Reset Sent' : 'Send Password Reset'}
+                                </span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => loadAccountIntoEditor(acc)}
+                                className="text-[11px] text-[#525252] hover:text-[#171717] hover:underline cursor-pointer"
+                              >
+                                Set New Password
+                              </button>
                             </div>
                           )}
                         </div>

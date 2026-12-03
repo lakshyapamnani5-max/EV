@@ -310,6 +310,13 @@ export function getInvoicePrefixForSeries(
   if (series === 'OWNER_NON_GST') {
     return settings.ownerNonGstPrefix || `OWN/${settings.financialYear}/`;
   }
+  if (series === 'NON_GST') {
+    return settings.nonGstInvoicePrefix || `NG/${settings.financialYear}/`;
+  }
+  const custom = (settings.customBillTypes || []).find((bt) => bt.id === series);
+  if (custom) {
+    return custom.prefix || `${custom.name.slice(0, 4).toUpperCase()}/${settings.financialYear}/`;
+  }
   return settings.nonGstInvoicePrefix || `NG/${settings.financialYear}/`;
 }
 
@@ -326,8 +333,11 @@ export function getNextInvoiceNumberPreview(
     seq = state.settings.nextGstInvoiceNumber || 1;
   } else if (series === 'OWNER_NON_GST') {
     seq = state.settings.nextOwnerNonGstInvoiceNumber || 1;
-  } else {
+  } else if (series === 'NON_GST') {
     seq = state.settings.nextNonGstInvoiceNumber || 1;
+  } else {
+    const custom = (state.settings.customBillTypes || []).find((bt) => bt.id === series);
+    seq = custom?.nextNumber || 1;
   }
   const prefix = getInvoicePrefixForSeries(state.settings, series);
   const sep = prefix.endsWith('/') || prefix.endsWith('-') ? '' : '-';
@@ -373,15 +383,19 @@ function allocateSeriesInvoiceNumber(
       if (series === 'GST') ws.settings.nextGstInvoiceNumber = ws.settings.seriesCounters[fy][series];
       else if (series === 'OWNER_NON_GST') {
         ws.settings.nextOwnerNonGstInvoiceNumber = ws.settings.seriesCounters[fy][series];
-      } else {
+      } else if (series === 'NON_GST') {
         ws.settings.nextNonGstInvoiceNumber = ws.settings.seriesCounters[fy][series];
+      } else if (ws.settings.customBillTypes) {
+        const custom = ws.settings.customBillTypes.find((bt) => bt.id === series);
+        if (custom) custom.nextNumber = ws.settings.seriesCounters[fy][series];
       }
     }
     return { invoiceNumber: trimmedCustom, overridden };
   }
 
   // Server-side atomic counter increment skipping any manually taken numbers
-  let seq = ws.settings.seriesCounters[fy][series] || 1;
+  const customType = (ws.settings.customBillTypes || []).find((bt) => bt.id === series);
+  let seq = ws.settings.seriesCounters[fy][series] || customType?.nextNumber || 1;
   const prefix = getInvoicePrefixForSeries(ws.settings, series);
   const sep = prefix.endsWith('/') || prefix.endsWith('-') ? '' : '-';
   let candidate = `${prefix}${sep}${String(seq).padStart(3, '0')}`;
@@ -392,13 +406,15 @@ function allocateSeriesInvoiceNumber(
   ws.settings.seriesCounters[fy][series] = seq + 1;
   if (series === 'GST') ws.settings.nextGstInvoiceNumber = seq + 1;
   else if (series === 'OWNER_NON_GST') ws.settings.nextOwnerNonGstInvoiceNumber = seq + 1;
-  else ws.settings.nextNonGstInvoiceNumber = seq + 1;
+  else if (series === 'NON_GST') ws.settings.nextNonGstInvoiceNumber = seq + 1;
+  else if (customType) customType.nextNumber = seq + 1;
 
   return { invoiceNumber: candidate, overridden: false };
 }
 
 export interface CreateSaleInput {
   operationId: string;
+  draftId?: string;
   branchId: string;
   customerId: string;
   invoiceType: 'GST' | 'NON_GST';
@@ -458,6 +474,16 @@ export function processSaleInvoice(
     state,
     input.operationId,
     (ws) => {
+      const existingDraft = input.draftId ? ws.sales[input.draftId] : undefined;
+      if (input.draftId) {
+        if (!existingDraft) {
+          throw new Error('Draft invoice not found.');
+        }
+        if (existingDraft.status !== 'Draft') {
+          throw new Error(`Only Draft invoices can be edited or finalized (current status: ${existingDraft.status}).`);
+        }
+      }
+
       const customer = ws.parties[input.customerId];
       if (!customer) throw new Error('Selected customer/dealer does not exist.');
 
@@ -470,12 +496,21 @@ export function processSaleInvoice(
         throw new Error('Dealer Sale requires selecting a party with category Dealer.');
       }
 
-      const invoiceSeries: InvoiceSeriesType =
-        input.invoiceType === 'GST'
+      const matchedCustomType = input.invoiceSeries
+        ? (ws.settings.customBillTypes || []).find((bt) => bt.id === input.invoiceSeries)
+        : undefined;
+      const effectiveInvoiceType: 'GST' | 'NON_GST' = matchedCustomType
+        ? matchedCustomType.isGst
           ? 'GST'
-          : input.invoiceSeries === 'OWNER_NON_GST'
-          ? 'OWNER_NON_GST'
-          : 'NON_GST';
+          : 'NON_GST'
+        : input.invoiceType;
+      const invoiceSeries: InvoiceSeriesType = matchedCustomType
+        ? matchedCustomType.id
+        : effectiveInvoiceType === 'GST'
+        ? 'GST'
+        : input.invoiceSeries === 'OWNER_NON_GST'
+        ? 'OWNER_NON_GST'
+        : 'NON_GST';
 
       const sparesCombinedAmt = round2(Math.max(0, Number(input.sparesCombinedAmount || 0)));
       const sparesList = (input.sparesParticulars || []).filter((p) => p.particular.trim() && p.amount > 0);
@@ -486,7 +521,7 @@ export function processSaleInvoice(
       const isInterState =
         Boolean(customer.stateCode) &&
         customer.stateCode !== ws.profile.stateCode &&
-        input.invoiceType === 'GST';
+        effectiveInvoiceType === 'GST';
 
       const computedLines: SaleLineItem[] = [];
       let subtotal = 0;
@@ -526,6 +561,11 @@ export function processSaleInvoice(
           if (!vehicle) throw new Error('Selected EV vehicle not found.');
 
           // Requirement #13 & #17: Prevent regular invoice from selling With Dealer stock
+          if (vehicle.status === 'Sold') {
+            throw new Error(
+              `EV ${vehicle.brand} ${vehicle.model} (${vehicle.chassisNumber || vehicle.id}) is not available (Current status: Sold).`
+            );
+          }
           if (transactionType === 'REGULAR') {
             if (vehicle.status === 'With Dealer') {
               throw new Error(
@@ -538,13 +578,11 @@ export function processSaleInvoice(
               );
             }
           } else {
-            // DEALER_APPROVAL
-            if (input.status === 'Finalized') {
-              if (vehicle.status !== 'With Dealer' || vehicle.assignedDealerId !== customer.id) {
-                throw new Error(
-                  `EV ${vehicle.brand} ${vehicle.model} is not currently assigned to dealer ${customer.name}.`
-                );
-              }
+            // DEALER_APPROVAL: unit must stay assigned to the selected dealer for both drafts and finalization
+            if (vehicle.status !== 'With Dealer' || vehicle.assignedDealerId !== customer.id) {
+              throw new Error(
+                `EV ${vehicle.brand} ${vehicle.model} is not currently assigned to dealer ${customer.name}.`
+              );
             }
           }
 
@@ -587,20 +625,22 @@ export function processSaleInvoice(
             throw new Error(`Duplicate motor number rejected: ${finalMotor} belongs to another EV.`);
           }
 
-          // Update missing vehicle numbers if filled during sale
-          if (finalChassis && finalChassis !== vehicle.chassisNumber) {
-            if (vehicle.chassisNumber) delete ws.indexes.chassisToVehicleId[vehicle.chassisNumber];
-            vehicle.chassisNumber = finalChassis;
-            ws.indexes.chassisToVehicleId[finalChassis] = vehicle.id;
+          // Only mutate vehicle master and indexes upon finalization (never during draft save)
+          if (input.status === 'Finalized') {
+            if (finalChassis && finalChassis !== vehicle.chassisNumber) {
+              if (vehicle.chassisNumber) delete ws.indexes.chassisToVehicleId[vehicle.chassisNumber];
+              vehicle.chassisNumber = finalChassis;
+              ws.indexes.chassisToVehicleId[finalChassis] = vehicle.id;
+            }
+            if (finalMotor && finalMotor !== vehicle.motorNumber) {
+              if (vehicle.motorNumber) delete ws.indexes.motorToVehicleId[vehicle.motorNumber];
+              vehicle.motorNumber = finalMotor;
+              ws.indexes.motorToVehicleId[finalMotor] = vehicle.id;
+            }
+            if (finalController) vehicle.controllerNumber = finalController;
+            if (finalBattery) vehicle.batterySerialNumber = finalBattery;
+            if (finalCharger) vehicle.chargerSerialNumber = finalCharger;
           }
-          if (finalMotor && finalMotor !== vehicle.motorNumber) {
-            if (vehicle.motorNumber) delete ws.indexes.motorToVehicleId[vehicle.motorNumber];
-            vehicle.motorNumber = finalMotor;
-            ws.indexes.motorToVehicleId[finalMotor] = vehicle.id;
-          }
-          if (finalController) vehicle.controllerNumber = finalController;
-          if (finalBattery) vehicle.batterySerialNumber = finalBattery;
-          if (finalCharger) vehicle.chargerSerialNumber = finalCharger;
 
           const unitPrice = round2(reqItem.unitPrice ?? vehicle.sellingPrice);
           if (unitPrice <= 0) throw new Error('Selling price must be positive.');
@@ -611,7 +651,7 @@ export function processSaleInvoice(
             discount,
             gstRate: vehicle.gstRate,
             gstInclusive: Boolean(reqItem.gstInclusive),
-            isTaxable: input.invoiceType === 'GST',
+            isTaxable: effectiveInvoiceType === 'GST',
             isInterState,
           });
 
@@ -726,7 +766,7 @@ export function processSaleInvoice(
             discount,
             gstRate: applicableGstRate,
             gstInclusive: Boolean(reqItem.gstInclusive),
-            isTaxable: input.invoiceType === 'GST',
+            isTaxable: effectiveInvoiceType === 'GST',
             isInterState,
           });
           const lineCogs = round2(unitCost * qty);
@@ -789,7 +829,7 @@ export function processSaleInvoice(
               discount: 0,
               gstRate: spRate,
               gstInclusive: Boolean(input.sparesGstInclusive),
-              isTaxable: input.invoiceType === 'GST',
+              isTaxable: effectiveInvoiceType === 'GST',
               isInterState,
             });
             subtotal = round2(subtotal + Number(sp.amount));
@@ -819,7 +859,7 @@ export function processSaleInvoice(
             discount: 0,
             gstRate: spRate,
             gstInclusive: Boolean(input.sparesGstInclusive),
-            isTaxable: input.invoiceType === 'GST',
+            isTaxable: effectiveInvoiceType === 'GST',
             isInterState,
           });
           subtotal = round2(subtotal + effectiveSparesTotal);
@@ -842,40 +882,50 @@ export function processSaleInvoice(
       let paidCash = round2(Math.max(0, input.paidCashAmount || 0));
       let paidBank = round2(Math.max(0, input.paidBankAmount || 0));
 
-      if (input.paymentMethod === 'Cash') {
-        paidCash = netCollectible;
-        paidBank = 0;
-      } else if (
-        input.paymentMethod === 'Bank' ||
-        input.paymentMethod === 'UPI' ||
-        input.paymentMethod === 'Card'
-      ) {
-        paidCash = 0;
-        paidBank = netCollectible;
-      } else if (input.paymentMethod === 'Credit') {
-        paidCash = 0;
-        paidBank = 0;
+      // Drafts never auto-assume full Cash/Bank receipt; balanceDue comes only from explicitly recorded amounts.
+      if (input.status === 'Finalized') {
+        if (input.paymentMethod === 'Cash') {
+          paidCash = netCollectible;
+          paidBank = 0;
+        } else if (
+          input.paymentMethod === 'Bank' ||
+          input.paymentMethod === 'UPI' ||
+          input.paymentMethod === 'Card'
+        ) {
+          paidCash = 0;
+          paidBank = netCollectible;
+        } else if (input.paymentMethod === 'Credit') {
+          paidCash = 0;
+          paidBank = 0;
+        }
       }
 
       const paidTotal = round2(paidCash + paidBank);
       if (paidTotal - netCollectible > 0.01) {
         throw new Error('Paid amount cannot exceed net invoice payable.');
       }
-      const balanceDue = round2(netCollectible - paidTotal);
+      const balanceDue = round2(Math.max(0, netCollectible - paidTotal));
       const grossProfit = round2(taxableTotal - totalCostOfGoods - dealerCommission);
 
       const now = Date.now();
-      const id = generateId('inv');
+      const id = existingDraft ? existingDraft.id : generateId('inv');
       let invoiceNumber: string;
       let invoiceNumberOverridden = false;
 
       if (input.status === 'Draft') {
-        invoiceNumber = input.customInvoiceNumber?.trim() || `DRAFT-${now.toString().slice(-5)}`;
+        const trimmedCustom = input.customInvoiceNumber?.trim();
+        invoiceNumber =
+          trimmedCustom && !trimmedCustom.toUpperCase().startsWith('DRAFT-')
+            ? trimmedCustom
+            : existingDraft?.invoiceNumber || `DRAFT-${now.toString().slice(-5)}`;
       } else {
+        const rawCustom = input.customInvoiceNumber?.trim();
+        const customForFinal =
+          rawCustom && !rawCustom.toUpperCase().startsWith('DRAFT-') ? rawCustom : undefined;
         const allocated = allocateSeriesInvoiceNumber(
           ws,
           invoiceSeries,
-          input.customInvoiceNumber
+          customForFinal
         );
         invoiceNumber = allocated.invoiceNumber;
         invoiceNumberOverridden = allocated.overridden;
@@ -887,8 +937,9 @@ export function processSaleInvoice(
         businessId: ws.profile.id,
         branchId: input.branchId,
         invoiceNumber,
-        invoiceType: input.invoiceType,
+        invoiceType: effectiveInvoiceType,
         invoiceSeries,
+        customBillTypeName: matchedCustomType?.name,
         transactionType,
         invoiceNumberOverridden: invoiceNumberOverridden || undefined,
         invoiceDate: input.invoiceDate || todayISO(),
@@ -901,6 +952,8 @@ export function processSaleInvoice(
         isInterState,
         items: computedLines,
         sparesCombinedAmount: effectiveSparesTotal > 0 ? effectiveSparesTotal : undefined,
+        sparesGstInclusive: effectiveSparesTotal > 0 ? Boolean(input.sparesGstInclusive) : undefined,
+        sparesGstRate: effectiveSparesTotal > 0 ? (input.sparesGstRate ?? (ws.settings.defaultSpareGstRate || 18)) : undefined,
         sparesParticulars: sparesList.length > 0 ? sparesList : undefined,
         additionalParticulars:
           input.additionalParticulars && input.additionalParticulars.some((l) => l.trim())
@@ -923,11 +976,12 @@ export function processSaleInvoice(
         balanceDue,
         creditedAmount: 0,
         status: input.status,
+        finalizedAt: input.status === 'Finalized' ? now : undefined,
         operationId: input.operationId,
         notes: input.notes?.trim() || undefined,
-        createdAt: now,
+        createdAt: existingDraft ? existingDraft.createdAt : now,
         updatedAt: now,
-        createdBy: actor.uid,
+        createdBy: existingDraft ? existingDraft.createdBy : actor.uid,
         updatedBy: actor.uid,
       };
 
@@ -955,13 +1009,15 @@ export function processSaleInvoice(
             v.updatedBy = actor.uid;
 
             if (transactionType === 'DEALER_APPROVAL') {
-              const assignment = Object.values(ws.dealerAssignments).find(
-                (a) =>
-                  a.dealerId === customer.id &&
-                  a.itemType === 'vehicle' &&
-                  a.itemId === v.id &&
-                  a.status === 'With Dealer'
-              );
+              const assignment = line.dealerAssignmentId
+                ? ws.dealerAssignments[line.dealerAssignmentId]
+                : Object.values(ws.dealerAssignments).find(
+                    (a) =>
+                      a.dealerId === customer.id &&
+                      a.itemType === 'vehicle' &&
+                      a.itemId === v.id &&
+                      a.status === 'With Dealer'
+                  );
               if (assignment) {
                 assignment.soldQuantity = 1;
                 assignment.remainingQuantity = 0;
@@ -1118,7 +1174,7 @@ export function processSaleInvoice(
           entryType: transactionType === 'DEALER_APPROVAL' ? 'DEALER_SALE' : 'SALE',
           referenceId: id,
           referenceNumber: invoiceNumber,
-          description: `Invoice ${invoiceNumber} (${input.invoiceType}${transactionType === 'DEALER_APPROVAL' ? ' · Dealer' : ''})`,
+          description: `Invoice ${invoiceNumber} (${effectiveInvoiceType}${transactionType === 'DEALER_APPROVAL' ? ' · Dealer' : ''})`,
           amountDelta: grandTotal,
         });
 
@@ -1256,6 +1312,80 @@ export function processSaleInvoice(
  * Cancels or returns a finalized invoice through full inventory, ledger, and journal reversal.
  * Never permanently deletes finalized invoices.
  */
+export interface DealerCommissionSummary {
+  dispatchedValue: number;
+  soldValue: number;
+  returnedValue: number;
+  expectedCommission: number;
+  earnedCommission: number;
+  paidCommission: number;
+  advanceTotal: number;
+  heldUnits: number;
+}
+
+/**
+ * Computes Dealer Ledger metrics cleanly separating Expected Commission (from active/non-returned dispatches),
+ * Earned Commission (strictly from finalized dealer sales/ledger entries, never drafts), and Paid Out Commission.
+ */
+export function computeDealerCommissionSummary(
+  state: BusinessDatabaseState,
+  dealerId: string
+): DealerCommissionSummary {
+  const assignments = Object.values(state.dealerAssignments || {}).filter(
+    (a) => a.dealerId === dealerId
+  );
+  const finalizedDealerSales = Object.values(state.sales || {}).filter(
+    (s) =>
+      s.status === 'Finalized' &&
+      s.customerId === dealerId &&
+      s.transactionType === 'DEALER_APPROVAL'
+  );
+  const ledgerCommissionEntries = Object.values(state.partyLedgers || {}).filter(
+    (l) => l.partyId === dealerId && l.entryType === 'DEALER_COMMISSION'
+  );
+  const payoutEntries = Object.values(state.payments || {}).filter(
+    (p) => p.partyId === dealerId && p.direction === 'OUT' && p.status !== 'cancelled'
+  );
+
+  let dispatchedValue = 0;
+  let soldValue = 0;
+  let returnedValue = 0;
+  let expectedCommission = 0;
+  let advanceTotal = 0;
+  let heldUnits = 0;
+
+  for (const a of assignments) {
+    const unitPrice = a.agreedPrice || a.originalUnitCost;
+    dispatchedValue = round2(dispatchedValue + unitPrice * a.quantity);
+    soldValue = round2(soldValue + unitPrice * a.soldQuantity);
+    returnedValue = round2(returnedValue + unitPrice * a.returnedQuantity);
+    const nonReturnedQty = Math.max(0, a.quantity - a.returnedQuantity);
+    expectedCommission = round2(expectedCommission + (a.commissionAmount || 0) * nonReturnedQty);
+    advanceTotal = round2(advanceTotal + (a.advanceReceived || 0));
+    heldUnits += a.remainingQuantity;
+  }
+
+  const earnedFromLedger = round2(
+    ledgerCommissionEntries.reduce((sum, entry) => sum + Math.abs(entry.amountDelta), 0)
+  );
+  const earnedFromSales = round2(
+    finalizedDealerSales.reduce((sum, inv) => sum + (inv.dealerCommission || 0), 0)
+  );
+  const earnedCommission = round2(Math.max(earnedFromLedger, earnedFromSales));
+  const paidCommission = round2(payoutEntries.reduce((sum, p) => sum + (p.amount || 0), 0));
+
+  return {
+    dispatchedValue,
+    soldValue,
+    returnedValue,
+    expectedCommission,
+    earnedCommission,
+    paidCommission,
+    advanceTotal,
+    heldUnits,
+  };
+}
+
 export function reverseSaleInvoice(
   state: BusinessDatabaseState,
   actor: Pick<UserAccount, 'uid' | 'name' | 'role'>,

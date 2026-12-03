@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { Download, Plus, ShieldCheck, Upload } from 'lucide-react';
+import { Download, Plus, ShieldCheck, Trash2, Upload } from 'lucide-react';
 import { useErp } from '../../contexts/ErpContext';
 import { CustomerSubscriptionPanel } from '../../components/subscription/CustomerSubscriptionPanel';
 import { erpClient, getSessionMode } from '../../services/database/client';
@@ -21,7 +21,7 @@ import {
   Select,
 } from '../../components/ui/primitives';
 import { downloadCSV, formatDateTimeIN, generateId, todayISO } from '../../utils/format';
-import type { BusinessDatabaseState, ModuleKey, UserRole } from '../../types';
+import type { BusinessDatabaseState, CustomBillType, ModuleKey, UserRole } from '../../types';
 
 const MODULE_KEYS: ModuleKey[] = [
   'dashboard',
@@ -93,6 +93,21 @@ export function SettingsPage() {
     ),
   });
 
+  const [customBillTypes, setCustomBillTypes] = useState<
+    Array<CustomBillType & { lastCounter: string }>
+  >(() => {
+    const fy = state?.settings.financialYear || '2026-27';
+    return (state?.settings.customBillTypes || []).map((bt) => ({
+      ...bt,
+      lastCounter: String(
+        Math.max(
+          0,
+          (state?.settings.seriesCounters?.[fy]?.[bt.id] ?? bt.nextNumber ?? 1) - 1
+        )
+      ),
+    }));
+  });
+
   // Owner Security Configuration (§7 & §10)
   const [ownerCurrentPass, setOwnerCurrentPass] = useState('');
   const [ownerNewPasscode, setOwnerNewPasscode] = useState('');
@@ -146,6 +161,31 @@ export function SettingsPage() {
     setSubmitting(true);
     try {
       const st = INDIAN_STATES.find((s) => s.code === profileForm.stateCode);
+      const fyKey = profileForm.financialYear || state.settings.financialYear;
+      const cleanedCustomBillTypes: CustomBillType[] = [];
+      const customCountersMap: Record<string, number> = {};
+      for (const bt of customBillTypes) {
+        const cleanName = bt.name.trim();
+        if (!cleanName) continue;
+        const cleanId =
+          bt.id ||
+          `BT_${cleanName
+            .toUpperCase()
+            .replace(/[^A-Z0-9]+/g, '_')
+            .replace(/^_+|_+$/g, '')}`;
+        const cleanPrefix =
+          bt.prefix.trim() || `${cleanName.slice(0, 3).toUpperCase()}/${fyKey}/`;
+        const nextNum = Math.max(1, Number(bt.lastCounter || 0) + 1);
+        cleanedCustomBillTypes.push({
+          id: cleanId,
+          name: cleanName,
+          prefix: cleanPrefix,
+          isGst: Boolean(bt.isGst),
+          nextNumber: nextNum,
+        });
+        customCountersMap[cleanId] = nextNum;
+      }
+
       const res = (await erpClient.updateSettings({
         profile: {
           businessName: profileForm.businessName,
@@ -168,17 +208,17 @@ export function SettingsPage() {
           gstInvoicePrefix: profileForm.gstInvoicePrefix,
           nonGstInvoicePrefix: profileForm.nonGstInvoicePrefix,
           ownerNonGstPrefix: profileForm.ownerNonGstPrefix,
+          customBillTypes: cleanedCustomBillTypes,
           creditNotePrefix: profileForm.creditNotePrefix,
           purchasePrefix: profileForm.purchasePrefix,
           seriesCounters: {
             ...(state.settings.seriesCounters || {}),
-            [profileForm.financialYear || state.settings.financialYear]: {
-              ...(state.settings.seriesCounters?.[
-                profileForm.financialYear || state.settings.financialYear
-              ] || {}),
-              GST: Math.max(0, Number(profileForm.gstCounter || 0)),
-              NON_GST: Math.max(0, Number(profileForm.nonGstCounter || 0)),
-              OWNER_NON_GST: Math.max(0, Number(profileForm.ownerNonGstCounter || 0)),
+            [fyKey]: {
+              ...(state.settings.seriesCounters?.[fyKey] || {}),
+              ...customCountersMap,
+              GST: Math.max(1, Number(profileForm.gstCounter || 0) + 1),
+              NON_GST: Math.max(1, Number(profileForm.nonGstCounter || 0) + 1),
+              OWNER_NON_GST: Math.max(1, Number(profileForm.ownerNonGstCounter || 0) + 1),
             },
           },
           nextGstInvoiceNumber: Math.max(1, Number(profileForm.gstCounter || 0) + 1),
@@ -529,6 +569,135 @@ export function SettingsPage() {
                       }
                     />
                   </div>
+                </div>
+
+                {/* Custom Bill Types (e.g., Import, Export, Proforma) */}
+                <div className="pt-4 border-t border-[#F1F5F9] space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h4 className="text-xs font-semibold text-[#171717]">
+                        Custom Bill Types (Import, Export, etc.)
+                      </h4>
+                      <p className="text-[11px] text-[#737373]">
+                        Add custom invoice series alongside GST &amp; Non-GST to use directly in POS billing.
+                      </p>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      onClick={() =>
+                        setCustomBillTypes((prev) => [
+                          ...prev,
+                          {
+                            id: `BT_${Date.now().toString().slice(-5)}`,
+                            name: '',
+                            prefix: '',
+                            isGst: true,
+                            nextNumber: 1,
+                            lastCounter: '0',
+                          },
+                        ])
+                      }
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      <span>Add Bill Type</span>
+                    </Button>
+                  </div>
+
+                  {customBillTypes.length > 0 && (
+                    <div className="space-y-2">
+                      {customBillTypes.map((bt, idx) => (
+                        <div
+                          key={bt.id}
+                          className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end p-3 rounded-lg bg-[#F8FAFC] border border-[#E5E7EB]"
+                        >
+                          <div className="sm:col-span-4">
+                            <Label>Bill Type Name</Label>
+                            <Input
+                              value={bt.name}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                const fy = profileForm.financialYear || '2026-27';
+                                setCustomBillTypes((prev) =>
+                                  prev.map((row, i) => {
+                                    if (i !== idx) return row;
+                                    const autoPrefix = val.trim()
+                                      ? `${val.trim().slice(0, 3).toUpperCase()}/${fy}/`
+                                      : '';
+                                    return {
+                                      ...row,
+                                      name: val,
+                                      prefix: row.prefix ? row.prefix : autoPrefix,
+                                    };
+                                  })
+                                );
+                              }}
+                            />
+                          </div>
+                          <div className="sm:col-span-3">
+                            <Label>Prefix</Label>
+                            <Input
+                              className="font-mono"
+                              value={bt.prefix}
+                              onChange={(e) =>
+                                setCustomBillTypes((prev) =>
+                                  prev.map((row, i) =>
+                                    i === idx ? { ...row, prefix: e.target.value } : row
+                                  )
+                                )
+                              }
+                            />
+                          </div>
+                          <div className="sm:col-span-2">
+                            <Label>Tax Mode</Label>
+                            <Select
+                              value={bt.isGst ? 'GST' : 'NON_GST'}
+                              onChange={(e) =>
+                                setCustomBillTypes((prev) =>
+                                  prev.map((row, i) =>
+                                    i === idx ? { ...row, isGst: e.target.value === 'GST' } : row
+                                  )
+                                )
+                              }
+                            >
+                              <option value="GST">GST</option>
+                              <option value="NON_GST">Non-GST</option>
+                            </Select>
+                          </div>
+                          <div className="sm:col-span-2">
+                            <Label>Last #</Label>
+                            <Input
+                              type="number"
+                              min="0"
+                              className="font-mono"
+                              value={bt.lastCounter}
+                              onChange={(e) =>
+                                setCustomBillTypes((prev) =>
+                                  prev.map((row, i) =>
+                                    i === idx ? { ...row, lastCounter: e.target.value } : row
+                                  )
+                                )
+                              }
+                            />
+                          </div>
+                          <div className="sm:col-span-1 flex justify-end pb-1">
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              aria-label={`Remove bill type ${bt.name || idx + 1}`}
+                              onClick={() =>
+                                setCustomBillTypes((prev) => prev.filter((_, i) => i !== idx))
+                              }
+                            >
+                              <Trash2 className="h-4 w-4 text-[#DC2626]" />
+                            </Button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               </div>
 

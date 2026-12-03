@@ -20,16 +20,40 @@ export function formatINR(amount: number, showDecimals = true): string {
 }
 
 /**
- * Formats ISO date string or timestamp to Indian DD/MM/YYYY
+ * Formats ISO date string or timestamp to Indian DD/MM/YYYY without UTC timezone drift on YYYY-MM-DD strings
  */
 export function formatDateIN(input: string | number | Date | undefined | null): string {
   if (!input) return '—';
+  if (typeof input === 'string') {
+    const match = input.trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
+    if (match) {
+      return `${match[3]}/${match[2]}/${match[1]}`;
+    }
+  }
   const date = input instanceof Date ? input : new Date(input);
   if (Number.isNaN(date.getTime())) return '—';
   const day = String(date.getDate()).padStart(2, '0');
   const month = String(date.getMonth() + 1).padStart(2, '0');
   const year = date.getFullYear();
   return `${day}/${month}/${year}`;
+}
+
+export function normalizeDateISO(input: string | undefined | null): string {
+  if (!input) return '';
+  const match = input.trim().match(/^(\d{4}-\d{2}-\d{2})/);
+  return match ? match[1] : input.trim().slice(0, 10);
+}
+
+export function isDateInRange(
+  dateStr: string | undefined | null,
+  from?: string,
+  to?: string
+): boolean {
+  const day = normalizeDateISO(dateStr);
+  if (!day) return false;
+  if (from && day < normalizeDateISO(from)) return false;
+  if (to && day > normalizeDateISO(to)) return false;
+  return true;
 }
 
 export function formatDateTimeIN(input: string | number | Date | undefined | null): string {
@@ -40,6 +64,12 @@ export function formatDateTimeIN(input: string | number | Date | undefined | nul
   const hours = String(date.getHours()).padStart(2, '0');
   const mins = String(date.getMinutes()).padStart(2, '0');
   return `${datePart}, ${hours}:${mins}`;
+}
+
+export function sanitizeUserAccount<T extends object>(user: T): T {
+  const safe = { ...user } as Record<string, unknown>;
+  delete safe.issuedPassword;
+  return safe as T;
 }
 
 export function todayISO(): string {

@@ -24,6 +24,7 @@ import {
   Select,
 } from '../../components/ui/primitives';
 import { downloadCSV, formatDateIN, formatINR, todayISO } from '../../utils/format';
+import { computeDealerCommissionSummary } from '../../services/billing/engine';
 import type {
   BusinessDatabaseState,
   CreditNoteType,
@@ -349,37 +350,20 @@ export function PartiesPage() {
 
   // Dealer Ledger Aggregations
   const dealerSummary = useMemo(() => {
-    if (!dealerAssignments.length) {
+    if (!state || !selectedParty) {
       return {
         dispatchedValue: 0,
         soldValue: 0,
         returnedValue: 0,
-        commissionTotal: 0,
+        expectedCommission: 0,
+        earnedCommission: 0,
+        paidCommission: 0,
         advanceTotal: 0,
         heldUnits: 0,
       };
     }
-    return dealerAssignments.reduce(
-      (acc, a) => {
-        const unitPrice = a.agreedPrice || a.originalUnitCost;
-        acc.dispatchedValue += unitPrice * a.quantity;
-        acc.soldValue += unitPrice * a.soldQuantity;
-        acc.returnedValue += unitPrice * a.returnedQuantity;
-        acc.commissionTotal += a.commissionAmount * a.soldQuantity;
-        acc.advanceTotal += a.advanceReceived;
-        acc.heldUnits += a.remainingQuantity;
-        return acc;
-      },
-      {
-        dispatchedValue: 0,
-        soldValue: 0,
-        returnedValue: 0,
-        commissionTotal: 0,
-        advanceTotal: 0,
-        heldUnits: 0,
-      }
-    );
-  }, [dealerAssignments]);
+    return computeDealerCommissionSummary(state, selectedParty.id);
+  }, [state, selectedParty]);
 
   return (
     <div className="space-y-6">
@@ -911,11 +895,14 @@ export function PartiesPage() {
             {/* Tab 3: Dedicated Dealer Stock & Ledger */}
             {statementTab === 'dealer_ledger' && (
               <div className="space-y-4">
-                <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                   <div className="p-3 rounded-lg bg-[#FFF7ED] border border-[#FED7AA]">
                     <p className="text-[11px] text-[#9A3412]">Stock Dispatched Value</p>
                     <p className="text-sm font-semibold num-cell text-[#171717]">
                       {formatINR(dealerSummary.dispatchedValue)}
+                    </p>
+                    <p className="text-[10px] text-[#9A3412] mt-0.5">
+                      Held Units: {dealerSummary.heldUnits} · Advance: {formatINR(dealerSummary.advanceTotal)}
                     </p>
                   </div>
                   <div className="p-3 rounded-lg bg-[#F8FAFC] border border-[#E5E7EB]">
@@ -925,10 +912,22 @@ export function PartiesPage() {
                     </p>
                   </div>
                   <div className="p-3 rounded-lg bg-[#F8FAFC] border border-[#E5E7EB]">
-                    <p className="text-[11px] text-[#737373]">Commission &amp; Advance</p>
+                    <p className="text-[11px] text-[#737373]">Expected Commission</p>
+                    <p className="text-sm font-semibold num-cell text-[#C2410C]">
+                      {formatINR(dealerSummary.expectedCommission)}
+                    </p>
+                    <p className="text-[10px] text-[#737373] mt-0.5">
+                      On non-returned dispatches
+                    </p>
+                  </div>
+                  <div className="p-3 rounded-lg bg-[#F8FAFC] border border-[#E5E7EB]">
+                    <p className="text-[11px] text-[#737373]">Earned / Paid Commission</p>
                     <p className="text-sm font-semibold num-cell text-[#171717]">
-                      {formatINR(dealerSummary.commissionTotal)} /{' '}
-                      {formatINR(dealerSummary.advanceTotal)}
+                      {formatINR(dealerSummary.earnedCommission)} /{' '}
+                      {formatINR(dealerSummary.paidCommission)}
+                    </p>
+                    <p className="text-[10px] text-[#737373] mt-0.5">
+                      Earned on finalized sales only
                     </p>
                   </div>
                 </div>

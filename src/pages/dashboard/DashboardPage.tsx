@@ -23,11 +23,15 @@ import {
   CreditCard,
 } from 'lucide-react';
 import { useErp } from '../../contexts/ErpContext';
-import { getCashAndBankBalances, getInvestmentSummary } from '../../services/accounting/engine';
+import {
+  computeProfitAndLoss,
+  getCashAndBankBalances,
+  getInvestmentSummary,
+} from '../../services/accounting/engine';
 import { getStockValuation } from '../../services/inventory/engine';
 import { resolveSubscriptionPlanPrices } from '../../services/admin/provisioning';
 import { Button, Card, SegmentedTabs } from '../../components/ui/primitives';
-import { formatDateIN, formatINR, round2, todayISO } from '../../utils/format';
+import { formatDateIN, formatINR, normalizeDateISO, round2, todayISO } from '../../utils/format';
 
 export function DashboardPage() {
   const { state, user, hasPermission } = useErp();
@@ -87,10 +91,20 @@ export function DashboardPage() {
     if (!state) return null;
     const today = todayISO();
     const finalizedSales = Object.values(state.sales).filter((s) => s.status === 'Finalized');
-    const todaySalesList = finalizedSales.filter((s) => s.invoiceDate === today);
+    const allCreditNotes = Object.values(state.creditNotes || {});
 
-    const todaysSales = round2(todaySalesList.reduce((sum, s) => sum + s.grandTotal, 0));
-    const todaysGrossProfit = round2(todaySalesList.reduce((sum, s) => sum + s.grossProfit, 0));
+    const todaySalesList = finalizedSales.filter((s) => normalizeDateISO(s.invoiceDate) === today);
+    const todayCreditNotes = allCreditNotes.filter((cn) => normalizeDateISO(cn.date) === today);
+
+    const todaysSales = round2(
+      todaySalesList.reduce((sum, s) => sum + s.grandTotal, 0) -
+        todayCreditNotes.reduce((sum, cn) => sum + cn.totalAmount, 0)
+    );
+    const todaysPnl = computeProfitAndLoss(state.journalEntries, { from: today, to: today });
+    const todaysCommissions = round2(
+      todaySalesList.reduce((sum, s) => sum + (s.dealerCommission || 0), 0)
+    );
+    const todaysGrossProfit = round2(todaysPnl.grossProfit - todaysCommissions);
 
     const cashBank = getCashAndBankBalances(state);
     const investment = getInvestmentSummary(state);
@@ -111,7 +125,7 @@ export function DashboardPage() {
         .reduce((s, p) => s + Math.abs(p.currentBalance), 0)
     );
 
-    // Build Sales Trend Series
+    // Build Sales Trend Series (net of credit notes & returns)
     const dailySeries: Array<{ label: string; sales: number; profit: number }> = [];
     for (let i = 9; i >= 0; i--) {
       const d = new Date();
@@ -119,20 +133,35 @@ export function DashboardPage() {
       const iso = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
         d.getDate()
       ).padStart(2, '0')}`;
-      const daySales = finalizedSales.filter((s) => s.invoiceDate === iso);
+      const daySales = finalizedSales.filter((s) => normalizeDateISO(s.invoiceDate) === iso);
+      const dayCns = allCreditNotes.filter((cn) => normalizeDateISO(cn.date) === iso);
+      const dayPnl = computeProfitAndLoss(state.journalEntries, { from: iso, to: iso });
+      const dayComms = round2(daySales.reduce((s, x) => s + (x.dealerCommission || 0), 0));
       dailySeries.push({
         label: `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}`,
-        sales: round2(daySales.reduce((s, x) => s + x.grandTotal, 0)),
-        profit: round2(daySales.reduce((s, x) => s + x.grossProfit, 0)),
+        sales: round2(
+          daySales.reduce((s, x) => s + x.grandTotal, 0) -
+            dayCns.reduce((s, cn) => s + cn.totalAmount, 0)
+        ),
+        profit: round2(dayPnl.grossProfit - dayComms),
       });
     }
 
     const monthlyMap = new Map<string, { sales: number; profit: number }>();
     for (const inv of finalizedSales) {
-      const ym = inv.invoiceDate.slice(0, 7);
+      const ym = normalizeDateISO(inv.invoiceDate).slice(0, 7);
+      if (!ym) continue;
       const cur = monthlyMap.get(ym) || { sales: 0, profit: 0 };
       cur.sales = round2(cur.sales + inv.grandTotal);
       cur.profit = round2(cur.profit + inv.grossProfit);
+      monthlyMap.set(ym, cur);
+    }
+    for (const cn of allCreditNotes) {
+      const ym = normalizeDateISO(cn.date).slice(0, 7);
+      if (!ym) continue;
+      const cur = monthlyMap.get(ym) || { sales: 0, profit: 0 };
+      cur.sales = round2(cur.sales - cn.totalAmount);
+      cur.profit = round2(cur.profit - cn.taxableAmount);
       monthlyMap.set(ym, cur);
     }
     const monthlySeries = Array.from(monthlyMap.entries())

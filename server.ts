@@ -4,9 +4,12 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import express, { type Request, type Response, type NextFunction } from 'express';
 import { createServer as createViteServer } from 'vite';
-import { DEFAULT_BRANCH_ID, ROLE_DEFAULT_PERMISSIONS } from './src/constants';
+import { DEFAULT_BRANCH_ID, DEFAULT_BUSINESS_ID, ROLE_DEFAULT_PERMISSIONS } from './src/constants';
 import type { BusinessDatabaseState, ModuleKey, UserAccount, UserRole } from './src/types';
-import { createEmptyBusinessState } from './src/services/database/seed';
+import {
+  createCustomerBusinessState,
+  createEmptyBusinessState,
+} from './src/services/database/seed';
 import firebaseWebConfig from './src/services/firebase/firebase-web-config.json';
 import {
   addSparePartRecord,
@@ -44,21 +47,23 @@ import {
   selectCustomerSubscriptionPlan,
   validateUpiId,
 } from './src/services/admin/provisioning';
-import { generateId, todayISO } from './src/utils/format';
+import { generateId, sanitizeUserAccount, todayISO } from './src/utils/format';
 
 const PORT = 3000;
-// Ephemeral in-memory signing key (no SESSION_SECRET env var required)
 const EPHEMERAL_SIGNING_KEY = crypto.randomBytes(32).toString('hex');
 const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'admin@drona.in').trim().toLowerCase();
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'admin123';
 const FIREBASE_API_KEY = process.env.VITE_FIREBASE_API_KEY || firebaseWebConfig.apiKey || '';
 
-// Trusted server-side state mirroring Firebase Realtime Database path /businesses/{businessId}
+// Primary Admin workspace + isolated per-customer dealership workspaces (tenantStates)
 let dbState: BusinessDatabaseState = createEmptyBusinessState(ADMIN_EMAIL);
+const tenantStates = new Map<string, BusinessDatabaseState>();
+tenantStates.set(dbState.profile.id, dbState);
+const platformAccounts = new Map<string, UserAccount>();
 
-// Server-side scrypt password store (never exposed to clients)
 interface StoredCredential {
   uid: string;
+  businessId: string;
   salt: string;
   hash: string;
 }
@@ -81,12 +86,30 @@ function verifyPassword(password: string, salt: string, expectedHash: string): b
 const credentialsByEmail = new Map<string, StoredCredential>();
 const activeSessions = new Map<
   string,
-  { sessionId: string; uid: string; deviceLabel: string; issuedAt: number }
+  { sessionId: string; uid: string; businessId: string; deviceLabel: string; issuedAt: number }
 >();
 
 const STATE_FILE_PATH = path.resolve(process.cwd(), 'data', 'local-state.json');
 const PDF_DIR_PATH = path.resolve(process.cwd(), 'data', 'purchase-pdfs');
 let ownerSecurityCredential: { salt: string; hash: string } | null = null;
+const ownerSecurityByBusiness = new Map<string, { salt: string; hash: string }>();
+
+function makeIsolatedBusinessId(uid: string): string {
+  const clean = uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 18);
+  return `biz_${clean || generateId('t')}`;
+}
+
+function getBusinessState(businessId?: string): BusinessDatabaseState {
+  if (!businessId || businessId === dbState.profile.id || businessId === DEFAULT_BUSINESS_ID) {
+    return dbState;
+  }
+  const existing = tenantStates.get(businessId);
+  if (existing) {
+    ensureInventoryCollections(existing);
+    return existing;
+  }
+  return dbState;
+}
 
 function saveLocalState(): void {
   try {
@@ -95,8 +118,23 @@ function saveLocalState(): void {
       fs.mkdirSync(dir, { recursive: true });
     }
     const credsObj = Object.fromEntries(credentialsByEmail.entries());
+    const tenantsObj: Record<string, BusinessDatabaseState> = {};
+    for (const [bId, bState] of tenantStates.entries()) {
+      if (bId !== dbState.profile.id) {
+        tenantsObj[bId] = bState;
+      }
+    }
+    const platformObj = Object.fromEntries(platformAccounts.entries());
+    const ownerSecObj = Object.fromEntries(ownerSecurityByBusiness.entries());
     const payload = JSON.stringify(
-      { state: dbState, credentials: credsObj, ownerSecurityCredential },
+      {
+        state: dbState,
+        tenants: tenantsObj,
+        platformAccounts: platformObj,
+        credentials: credsObj,
+        ownerSecurityCredential,
+        ownerSecurityByBusiness: ownerSecObj,
+      },
       null,
       2
     );
@@ -114,15 +152,50 @@ function loadLocalState(): void {
       if (parsed.state && typeof parsed.state === 'object') {
         dbState = parsed.state;
         ensureInventoryCollections(dbState);
+        tenantStates.set(dbState.profile.id, dbState);
+      }
+      if (parsed.tenants && typeof parsed.tenants === 'object') {
+        for (const [bId, tState] of Object.entries(parsed.tenants)) {
+          if (tState && typeof tState === 'object') {
+            ensureInventoryCollections(tState as BusinessDatabaseState);
+            tenantStates.set(bId, tState as BusinessDatabaseState);
+          }
+        }
+      }
+      if (parsed.platformAccounts && typeof parsed.platformAccounts === 'object') {
+        for (const [uid, acc] of Object.entries(parsed.platformAccounts)) {
+          if (acc && typeof acc === 'object') {
+            platformAccounts.set(uid, acc as UserAccount);
+          }
+        }
       }
       if (parsed.credentials && typeof parsed.credentials === 'object') {
         for (const [email, cred] of Object.entries(parsed.credentials)) {
-          credentialsByEmail.set(email.toLowerCase(), cred as StoredCredential);
+          const c = cred as Partial<StoredCredential>;
+          if (c.uid && c.salt && c.hash) {
+            credentialsByEmail.set(email.toLowerCase(), {
+              uid: c.uid,
+              businessId: c.businessId || dbState.profile.id,
+              salt: c.salt,
+              hash: c.hash,
+            });
+          }
         }
       }
       if (parsed.ownerSecurityCredential?.salt && parsed.ownerSecurityCredential?.hash) {
         ownerSecurityCredential = parsed.ownerSecurityCredential;
         dbState.settings.ownerAuthConfigured = true;
+        ownerSecurityByBusiness.set(dbState.profile.id, parsed.ownerSecurityCredential);
+      }
+      if (parsed.ownerSecurityByBusiness && typeof parsed.ownerSecurityByBusiness === 'object') {
+        for (const [bId, sec] of Object.entries(parsed.ownerSecurityByBusiness)) {
+          const s = sec as { salt?: string; hash?: string };
+          if (s?.salt && s?.hash) {
+            ownerSecurityByBusiness.set(bId, { salt: s.salt, hash: s.hash });
+            const st = tenantStates.get(bId);
+            if (st) st.settings.ownerAuthConfigured = true;
+          }
+        }
       }
     }
   } catch (err) {
@@ -130,22 +203,23 @@ function loadLocalState(): void {
   }
 }
 
-function ensureActiveSessionsBucket(uid: string) {
-  if (!dbState.activeSessions) dbState.activeSessions = {};
-  if (!dbState.activeSessions[uid]) dbState.activeSessions[uid] = {};
-  return dbState.activeSessions[uid];
+function ensureActiveSessionsBucket(biz: BusinessDatabaseState, uid: string) {
+  if (!biz.activeSessions) biz.activeSessions = {};
+  if (!biz.activeSessions[uid]) biz.activeSessions[uid] = {};
+  return biz.activeSessions[uid];
 }
 
-function listActiveSessionsForUid(uid: string) {
-  const bucket = dbState.activeSessions?.[uid] || {};
+function listActiveSessionsForUid(biz: BusinessDatabaseState, uid: string) {
+  const bucket = biz.activeSessions?.[uid] || {};
   return Object.values(bucket);
 }
 
 function seedDefaultCredentials(): void {
   loadLocalState();
-  // Clear stale local sessions on server restart so dead tabs never lock out accounts
   activeSessions.clear();
-  dbState.activeSessions = {};
+  for (const biz of tenantStates.values()) {
+    biz.activeSessions = {};
+  }
 
   const existingAdmin = Object.values(dbState.users).find(
     (u) => u.email.toLowerCase() === ADMIN_EMAIL
@@ -153,16 +227,65 @@ function seedDefaultCredentials(): void {
   const adminUid = existingAdmin?.uid || 'usr_owner_01';
   if (!existingAdmin) {
     const emptyBase = createEmptyBusinessState(ADMIN_EMAIL);
-    dbState.users[adminUid] = { ...emptyBase.users['usr_owner_01'], uid: adminUid, email: ADMIN_EMAIL };
+    dbState.users[adminUid] = {
+      ...emptyBase.users['usr_owner_01'],
+      uid: adminUid,
+      businessId: dbState.profile.id,
+      email: ADMIN_EMAIL,
+      isPlatformAdmin: true,
+    };
   }
   const { salt, hash } = hashPassword(ADMIN_PASSWORD);
-  credentialsByEmail.set(ADMIN_EMAIL, { uid: adminUid, salt, hash });
+  credentialsByEmail.set(ADMIN_EMAIL, {
+    uid: adminUid,
+    businessId: dbState.profile.id,
+    salt,
+    hash,
+  });
+
+  // Migrate any legacy non-admin provisioned customer owners sitting inside dbState into clean isolated 0000 tenants
+  for (const [uKey, uVal] of Object.entries({ ...dbState.users })) {
+    const emailLower = uVal.email.toLowerCase();
+    if (emailLower === ADMIN_EMAIL || uVal.isPlatformAdmin) continue;
+    if (uVal.role === 'owner' && uVal.subscription) {
+      const targetBizId =
+        uVal.businessId &&
+        uVal.businessId !== dbState.profile.id &&
+        uVal.businessId !== DEFAULT_BUSINESS_ID &&
+        uVal.businessId !== 'biz_voltedge_main'
+          ? uVal.businessId
+          : makeIsolatedBusinessId(uVal.uid);
+      const isolatedOwner: UserAccount = {
+        ...uVal,
+        businessId: targetBizId,
+        isPlatformAdmin: false,
+      };
+      if (!tenantStates.has(targetBizId)) {
+        tenantStates.set(
+          targetBizId,
+          createCustomerBusinessState({
+            businessId: targetBizId,
+            dealershipName: uVal.subscription.dealershipName || uVal.name,
+            ownerUser: isolatedOwner,
+          })
+        );
+      }
+      platformAccounts.set(uVal.uid, isolatedOwner);
+      const existingCred = credentialsByEmail.get(emailLower);
+      if (existingCred) {
+        credentialsByEmail.set(emailLower, { ...existingCred, businessId: targetBizId });
+      }
+      delete dbState.users[uKey];
+    }
+  }
+
   saveLocalState();
 }
 seedDefaultCredentials();
 
 function issueToken(
   uid: string,
+  businessId: string,
   deviceLabel = 'Web Browser',
   options?: { skipActiveSessionSlot?: boolean }
 ): { token: string; sessionId: string } {
@@ -170,13 +293,14 @@ function issueToken(
   const nonce = crypto.randomBytes(24).toString('hex');
   const sig = crypto
     .createHmac('sha256', EPHEMERAL_SIGNING_KEY)
-    .update(`${uid}.${sessionId}.${nonce}`)
+    .update(`${uid}.${businessId}.${sessionId}.${nonce}`)
     .digest('hex');
   const token = `${uid}.${sessionId}.${nonce}.${sig}`;
   const now = Date.now();
-  activeSessions.set(token, { sessionId, uid, deviceLabel, issuedAt: now });
+  activeSessions.set(token, { sessionId, uid, businessId, deviceLabel, issuedAt: now });
   if (!options?.skipActiveSessionSlot) {
-    const bucket = ensureActiveSessionsBucket(uid);
+    const biz = getBusinessState(businessId);
+    const bucket = ensureActiveSessionsBucket(biz, uid);
     bucket[sessionId] = {
       sessionId,
       uid,
@@ -188,58 +312,101 @@ function issueToken(
   return { token, sessionId };
 }
 
-function findAccountByUidOrEmail(uid: string, email?: string): UserAccount | undefined {
-  if (uid && dbState.users[uid]) return dbState.users[uid];
+function findAccountAcrossTenants(
+  uid: string,
+  email?: string
+): { user: UserAccount; businessId: string; state: BusinessDatabaseState } | undefined {
   const normalized = String(email || '').trim().toLowerCase();
-  if (normalized) {
-    return Object.values(dbState.users).find((u) => u.email.toLowerCase() === normalized);
+
+  const pAcc =
+    (uid && platformAccounts.get(uid)) ||
+    (normalized
+      ? Array.from(platformAccounts.values()).find((u) => u.email.toLowerCase() === normalized)
+      : undefined);
+  if (pAcc) {
+    const bId = pAcc.businessId || makeIsolatedBusinessId(pAcc.uid);
+    const tState = getBusinessState(bId);
+    const tenantUser = tState.users[pAcc.uid] || pAcc;
+    return { user: tenantUser, businessId: bId, state: tState };
+  }
+
+  for (const [bId, bState] of tenantStates.entries()) {
+    if (uid && bState.users?.[uid]) {
+      return { user: bState.users[uid], businessId: bId, state: bState };
+    }
+    if (normalized) {
+      const match = Object.values(bState.users || {}).find(
+        (u) => u.email.toLowerCase() === normalized
+      );
+      if (match) {
+        return { user: match, businessId: bId, state: bState };
+      }
+    }
   }
   return undefined;
+}
+
+function getAdminPortalState(): BusinessDatabaseState {
+  const mergedUsers: Record<string, UserAccount> = { ...dbState.users };
+  for (const acc of platformAccounts.values()) {
+    const tenant = tenantStates.get(acc.businessId);
+    const freshAcc = tenant?.users?.[acc.uid] || acc;
+    mergedUsers[acc.uid] = freshAcc;
+  }
+  return {
+    ...dbState,
+    users: mergedUsers,
+  };
 }
 
 function sanitizeStateForUser(
   state: BusinessDatabaseState,
   viewer?: UserAccount
 ): BusinessDatabaseState {
+  const isAdminHome = Boolean(viewer?.isPlatformAdmin && state.profile.id === dbState.profile.id);
   const canViewKyc = Boolean(
     viewer && (viewer.role === 'owner' || viewer.role === 'manager' || viewer.isPlatformAdmin)
   );
-  if (viewer?.isPlatformAdmin && canViewKyc) return state;
+  if (isAdminHome) {
+    return getAdminPortalState();
+  }
   const safeUsers: Record<string, UserAccount> = {};
   for (const [k, u] of Object.entries(state.users || {})) {
-    const { issuedPassword: _hidden, ...rest } = u;
-    safeUsers[k] = rest;
+    safeUsers[k] = sanitizeUserAccount(u);
   }
   return {
     ...state,
     users: safeUsers,
     customerKyc: canViewKyc ? state.customerKyc || {} : {},
+    adminUpiConfig: state.adminUpiConfig || dbState.adminUpiConfig,
   };
 }
 
 async function verifyOwnerSecret(
+  biz: BusinessDatabaseState,
   ownerSecret: string,
   ownerEmailHint?: string
 ): Promise<{ ok: boolean; ownerUid?: string; ownerEmail?: string }> {
   const secret = String(ownerSecret || '').trim();
   if (!secret) return { ok: false };
 
-  const ownerUsers = Object.values(dbState.users).filter(
+  const ownerUsers = Object.values(biz.users).filter(
     (u) => u.status === 'active' && (u.role === 'owner' || u.isPlatformAdmin)
   );
   const candidateEmails = ownerEmailHint
     ? [ownerEmailHint.trim().toLowerCase(), ...ownerUsers.map((u) => u.email.toLowerCase())]
     : ownerUsers.map((u) => u.email.toLowerCase());
 
-  if (ownerSecurityCredential) {
-    if (verifyPassword(secret, ownerSecurityCredential.salt, ownerSecurityCredential.hash)) {
-      const primaryOwner = ownerUsers[0];
-      return {
-        ok: true,
-        ownerUid: primaryOwner?.uid || 'usr_owner_01',
-        ownerEmail: primaryOwner?.email || ADMIN_EMAIL,
-      };
-    }
+  const bizSec =
+    ownerSecurityByBusiness.get(biz.profile.id) ||
+    (biz.profile.id === dbState.profile.id ? ownerSecurityCredential : null);
+  if (bizSec && verifyPassword(secret, bizSec.salt, bizSec.hash)) {
+    const primaryOwner = ownerUsers[0];
+    return {
+      ok: true,
+      ownerUid: primaryOwner?.uid || 'usr_owner_01',
+      ownerEmail: primaryOwner?.email || ADMIN_EMAIL,
+    };
   }
 
   for (const em of [...new Set(candidateEmails)]) {
@@ -273,22 +440,24 @@ async function verifyOwnerSecret(
   return { ok: false };
 }
 
-function revokeAllSessionsForUid(uid: string): number {
+function revokeAllSessionsForUid(uid: string, businessId?: string): number {
   let count = 0;
   for (const [tok, sess] of activeSessions.entries()) {
-    if (sess.uid === uid) {
+    if (sess.uid === uid && (!businessId || sess.businessId === businessId)) {
       activeSessions.delete(tok);
       count++;
     }
   }
-  if (dbState.activeSessions?.[uid]) {
-    count = Math.max(count, Object.keys(dbState.activeSessions[uid]).length);
-    delete dbState.activeSessions[uid];
+  const targets = businessId ? [getBusinessState(businessId)] : Array.from(tenantStates.values());
+  for (const biz of targets) {
+    if (biz.activeSessions?.[uid]) {
+      count = Math.max(count, Object.keys(biz.activeSessions[uid]).length);
+      delete biz.activeSessions[uid];
+    }
   }
   return count;
 }
 
-// Per-business serialization lock to prevent concurrent stock race conditions
 let operationQueue: Promise<unknown> = Promise.resolve();
 function withBusinessLock<T>(fn: () => Promise<T> | T): Promise<T> {
   const next = operationQueue.then(async () => {
@@ -300,7 +469,6 @@ function withBusinessLock<T>(fn: () => Promise<T> | T): Promise<T> {
   return next;
 }
 
-// Lightweight in-memory rate limiter for auth and sensitive operations
 const rateBuckets = new Map<string, { count: number; resetAt: number }>();
 function checkRateLimit(key: string, maxReq: number, windowMs: number): boolean {
   const now = Date.now();
@@ -316,6 +484,7 @@ function checkRateLimit(key: string, maxReq: number, windowMs: number): boolean 
 
 interface AuthedRequest extends Request {
   user?: UserAccount;
+  businessId?: string;
   sessionId?: string;
 }
 
@@ -367,39 +536,39 @@ async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction
   const header = req.headers.authorization || '';
   const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
 
-  // 1. Session Token lookup
+  // 1. Session Token lookup (bound strictly to the token's businessId!)
   const session = token ? activeSessions.get(token) : undefined;
   if (session) {
-    const user = dbState.users[session.uid];
+    const biz = getBusinessState(session.businessId);
+    const user = biz.users[session.uid];
     if (!user || user.status !== 'active' || user.subscription?.status === 'Suspended') {
       activeSessions.delete(token);
-      if (dbState.activeSessions?.[session.uid]) {
-        delete dbState.activeSessions[session.uid][session.sessionId];
+      if (biz.activeSessions?.[session.uid]) {
+        delete biz.activeSessions[session.uid][session.sessionId];
       }
       res.status(403).json({ error: 'Account is inactive or suspended. Contact the administrator.' });
       return;
     }
-    if (dbState.activeSessions?.[session.uid]?.[session.sessionId]) {
-      dbState.activeSessions[session.uid][session.sessionId].lastSeenAt = Date.now();
+    if (biz.activeSessions?.[session.uid]?.[session.sessionId]) {
+      biz.activeSessions[session.uid][session.sessionId].lastSeenAt = Date.now();
     }
     req.user = user;
+    req.businessId = session.businessId;
     req.sessionId = session.sessionId;
     next();
     return;
   }
 
-  // 2. Cryptographically verified Firebase ID Token lookup
+  // 2. Cryptographically verified Firebase ID Token lookup across tenants
   if (token && token.startsWith('eyJ') && token.includes('.')) {
     const verified = await verifyFirebaseIdToken(token);
     if (verified) {
       const { uid, email, name } = verified;
-      let user =
-        dbState.users[uid] ||
-        Object.values(dbState.users).find((u) => u.email.toLowerCase() === email);
+      let match = findAccountAcrossTenants(uid, email);
 
-      if (!user && email === ADMIN_EMAIL) {
+      if (!match && email === ADMIN_EMAIL) {
         const now = Date.now();
-        user = {
+        const adminUser: UserAccount = {
           uid,
           businessId: dbState.profile.id,
           branchId: DEFAULT_BRANCH_ID,
@@ -413,16 +582,19 @@ async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction
           createdAt: now,
           updatedAt: now,
         };
-        dbState.users[uid] = user;
+        dbState.users[uid] = adminUser;
         saveLocalState();
+        match = { user: adminUser, businessId: dbState.profile.id, state: dbState };
       }
 
-      if (user) {
+      if (match) {
+        const { user, businessId } = match;
         if (user.status !== 'active' || user.subscription?.status === 'Suspended') {
           res.status(403).json({ error: 'Account is inactive or suspended. Contact the administrator.' });
           return;
         }
         req.user = user;
+        req.businessId = businessId;
         req.sessionId = `fb_${uid}`;
         next();
         return;
@@ -431,6 +603,10 @@ async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction
   }
 
   res.status(401).json({ error: 'Authentication required. Please sign in.' });
+}
+
+function getReqBiz(req: AuthedRequest): BusinessDatabaseState {
+  return getBusinessState(req.businessId || req.user?.businessId);
 }
 
 function requirePermission(moduleKey: ModuleKey) {
@@ -482,12 +658,11 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '20mb' }));
 
-  // Health check
   app.get('/api/health', (_req, res) => {
     res.json({ status: 'ok', engine: 'auth-rtdb-erp' });
   });
 
-  // --- AUTHENTICATION ROUTES (No public registration) ---
+  // --- AUTHENTICATION ROUTES ---
   app.post('/api/auth/login', (req, res) => {
     const ip = req.ip || 'local';
     if (!checkRateLimit(`login:${ip}`, 30, 60_000)) {
@@ -501,7 +676,8 @@ async function startServer() {
       res.status(401).json({ error: 'Invalid email or password.' });
       return;
     }
-    const user = dbState.users[cred.uid];
+    const biz = getBusinessState(cred.businessId);
+    const user = biz.users[cred.uid] || platformAccounts.get(cred.uid);
     if (!user) {
       res.status(403).json({ error: 'Account record not found.' });
       return;
@@ -509,7 +685,7 @@ async function startServer() {
 
     const allowance = evaluateLoginAllowance({
       user,
-      activeSessions: listActiveSessionsForUid(user.uid),
+      activeSessions: listActiveSessionsForUid(biz, user.uid),
     });
     if (!allowance.allowed) {
       res.status(403).json({ error: allowance.reason });
@@ -517,11 +693,11 @@ async function startServer() {
     }
 
     user.lastLoginAt = Date.now();
-    const { token, sessionId } = issueToken(user.uid, parseDeviceLabel(req));
-    res.json({ token, sessionId, user });
+    const { token, sessionId } = issueToken(user.uid, cred.businessId, parseDeviceLabel(req));
+    const safeUser = sanitizeUserAccount(user);
+    res.json({ token, sessionId, user: safeUser });
   });
 
-  // Verify initial admin bootstrap credentials on server so client never embeds passwords
   app.post('/api/auth/verify-admin-bootstrap', (req, res) => {
     const ip = req.ip || 'local';
     if (!checkRateLimit(`admin-bootstrap:${ip}`, 20, 60_000)) {
@@ -556,25 +732,29 @@ async function startServer() {
     const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
     if (token) {
       const sess = activeSessions.get(token);
-      if (sess && dbState.activeSessions?.[sess.uid]) {
-        delete dbState.activeSessions[sess.uid][sess.sessionId];
+      if (sess) {
+        const biz = getBusinessState(sess.businessId);
+        if (biz.activeSessions?.[sess.uid]) {
+          delete biz.activeSessions[sess.uid][sess.sessionId];
+        }
       }
       activeSessions.delete(token);
     }
     res.json({ ok: true });
   });
 
-  // --- PROTECTED ERP ROUTES ---
+  // --- PROTECTED ERP ROUTES (Scoped per Tenant Business) ---
   app.get('/api/state', requireAuth, (req: AuthedRequest, res) => {
-    res.json(sanitizeStateForUser(dbState, req.user));
+    const biz = getReqBiz(req);
+    res.json(sanitizeStateForUser(biz, req.user));
   });
 
-  // Vehicles (EV Inventory)
   app.post('/api/vehicles', requireAuth, requirePermission('stock'), async (req: AuthedRequest, res) => {
     try {
+      const biz = getReqBiz(req);
       const result = await withBusinessLock(() => {
-        const supplier = dbState.parties[String(req.body?.supplierId || '')];
-        return addVehicleRecord(dbState, req.user!, {
+        const supplier = biz.parties[String(req.body?.supplierId || '')];
+        return addVehicleRecord(biz, req.user!, {
           branchId: req.user!.branchId || DEFAULT_BRANCH_ID,
           brand: String(req.body?.brand || ''),
           model: String(req.body?.model || ''),
@@ -600,18 +780,18 @@ async function startServer() {
           isOpeningStock: Boolean(req.body?.isOpeningStock ?? true),
         });
       });
-      res.status(201).json({ vehicle: result, state: sanitizeStateForUser(dbState, req.user) });
+      res.status(201).json({ vehicle: result, state: sanitizeStateForUser(biz, req.user) });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
   });
 
-  // Spare Parts / Batteries / Chargers / Others
   app.post('/api/spare-parts', requireAuth, requirePermission('stock'), async (req: AuthedRequest, res) => {
     try {
+      const biz = getReqBiz(req);
       const result = await withBusinessLock(() => {
-        const supplier = dbState.parties[String(req.body?.supplierId || '')];
-        return addSparePartRecord(dbState, req.user!, {
+        const supplier = biz.parties[String(req.body?.supplierId || '')];
+        return addSparePartRecord(biz, req.user!, {
           branchId: req.user!.branchId || DEFAULT_BRANCH_ID,
           productCategory: req.body?.productCategory,
           name: String(req.body?.name || ''),
@@ -636,23 +816,23 @@ async function startServer() {
           isOpeningStock: Boolean(req.body?.isOpeningStock ?? true),
         });
       });
-      res.status(201).json({ sparePart: result, state: sanitizeStateForUser(dbState, req.user) });
+      res.status(201).json({ sparePart: result, state: sanitizeStateForUser(biz, req.user) });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
   });
 
-  // Owner-Authorized Stock Removal (never permanently deletes records)
   app.post('/api/stock/remove', requireAuth, requirePermission('stock'), async (req: AuthedRequest, res) => {
     try {
+      const biz = getReqBiz(req);
       const ownerSecret = String(req.body?.ownerPassword || '');
-      const verification = await verifyOwnerSecret(ownerSecret, req.body?.ownerEmail || req.user?.email);
+      const verification = await verifyOwnerSecret(biz, ownerSecret, req.body?.ownerEmail || req.user?.email);
       if (!verification.ok) {
         res.status(403).json({ error: 'Owner authorization failed. Invalid owner password or security passcode.' });
         return;
       }
       const adjustment = await withBusinessLock(() =>
-        removeStockWithAuthorization(dbState, req.user!, {
+        removeStockWithAuthorization(biz, req.user!, {
           operationId: String(req.body?.operationId || generateId('op_rem')),
           branchId: req.user!.branchId || DEFAULT_BRANCH_ID,
           itemType: req.body?.itemType === 'vehicle' ? 'vehicle' : 'spare_part',
@@ -667,7 +847,7 @@ async function startServer() {
           authorizedByEmail: verification.ownerEmail,
         })
       );
-      res.status(201).json({ adjustment, state: sanitizeStateForUser(dbState, req.user) });
+      res.status(201).json({ adjustment, state: sanitizeStateForUser(biz, req.user) });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
@@ -679,8 +859,9 @@ async function startServer() {
     requirePermission('stock'),
     async (req: AuthedRequest, res) => {
       try {
+        const biz = getReqBiz(req);
         const part = await withBusinessLock(() =>
-          adjustSparePartDamage(dbState, req.user!, {
+          adjustSparePartDamage(biz, req.user!, {
             branchId: req.user!.branchId || DEFAULT_BRANCH_ID,
             sparePartId: String(req.body?.sparePartId || ''),
             damagedQty: Number(req.body?.damagedQty || 0),
@@ -688,18 +869,18 @@ async function startServer() {
             date: req.body?.date ? String(req.body.date) : undefined,
           })
         );
-        res.json({ sparePart: part, state: dbState });
+        res.json({ sparePart: part, state: sanitizeStateForUser(biz, req.user) });
       } catch (err) {
         res.status(400).json({ error: (err as Error).message });
       }
     }
   );
 
-  // Parties & Restricted KYC
   app.post('/api/parties', requireAuth, requirePermission('parties'), async (req: AuthedRequest, res) => {
     try {
+      const biz = getReqBiz(req);
       const party = await withBusinessLock(() =>
-        createParty(dbState, req.user!, {
+        createParty(biz, req.user!, {
           branchId: req.user!.branchId || DEFAULT_BRANCH_ID,
           name: String(req.body?.name || ''),
           category: req.body?.category || 'Customer',
@@ -714,7 +895,7 @@ async function startServer() {
           notes: req.body?.notes ? String(req.body.notes) : undefined,
         })
       );
-      res.status(201).json({ party, state: sanitizeStateForUser(dbState, req.user) });
+      res.status(201).json({ party, state: sanitizeStateForUser(biz, req.user) });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
@@ -728,14 +909,16 @@ async function startServer() {
       res.status(403).json({ error: 'Restricted: Only Owner or Manager may inspect full Aadhaar/PAN details.' });
       return;
     }
-    const kyc = dbState.customerKyc?.[String(req.params.id)] || null;
+    const biz = getReqBiz(req);
+    const kyc = biz.customerKyc?.[String(req.params.id)] || null;
     res.json({ kyc });
   });
 
   app.patch('/api/parties/:id', requireAuth, requirePermission('parties'), async (req: AuthedRequest, res) => {
     try {
+      const biz = getReqBiz(req);
       const party = await withBusinessLock(() =>
-        updatePartyKycOrDetails(dbState, req.user!, String(req.params.id), {
+        updatePartyKycOrDetails(biz, req.user!, String(req.params.id), {
           name: req.body?.name,
           mobile: req.body?.mobile,
           address: req.body?.address,
@@ -744,13 +927,12 @@ async function startServer() {
           panNumber: req.body?.panNumber,
         })
       );
-      res.json({ party, state: sanitizeStateForUser(dbState, req.user) });
+      res.json({ party, state: sanitizeStateForUser(biz, req.user) });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
   });
 
-  // Purchases & Purchase PDF Attachments
   app.post('/api/purchases/upload-pdf', requireAuth, requirePermission('purchases'), (req: AuthedRequest, res) => {
     try {
       const fileName = String(req.body?.fileName || 'purchase-bill.pdf').replace(/[^a-zA-Z0-9._-]/g, '_');
@@ -802,8 +984,9 @@ async function startServer() {
 
   app.post('/api/purchases/:id/attachment', requireAuth, requirePermission('purchases'), async (req: AuthedRequest, res) => {
     try {
+      const biz = getReqBiz(req);
       const purchase = await withBusinessLock(() =>
-        attachOrReplacePurchasePdf(dbState, req.user!, String(req.params.id), {
+        attachOrReplacePurchasePdf(biz, req.user!, String(req.params.id), {
           fileName: String(req.body?.fileName || 'purchase-bill.pdf'),
           contentType: 'application/pdf',
           sizeBytes: Number(req.body?.sizeBytes || 0),
@@ -813,7 +996,7 @@ async function startServer() {
           uploadedBy: String(req.body?.uploadedBy || req.user!.email),
         })
       );
-      res.json({ purchase, state: sanitizeStateForUser(dbState, req.user) });
+      res.json({ purchase, state: sanitizeStateForUser(biz, req.user) });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
@@ -821,8 +1004,9 @@ async function startServer() {
 
   app.post('/api/purchases', requireAuth, requirePermission('purchases'), async (req: AuthedRequest, res) => {
     try {
+      const biz = getReqBiz(req);
       const out = await withBusinessLock(() =>
-        processPurchase(dbState, req.user!, {
+        processPurchase(biz, req.user!, {
           operationId: String(req.body?.operationId || generateId('op_pur')),
           branchId: req.user!.branchId || DEFAULT_BRANCH_ID,
           purchaseCategory: req.body?.purchaseCategory,
@@ -844,7 +1028,7 @@ async function startServer() {
           items: Array.isArray(req.body?.items) ? req.body.items : [],
         })
       );
-      res.status(201).json({ ...out, state: sanitizeStateForUser(dbState, req.user) });
+      res.status(201).json({ ...out, state: sanitizeStateForUser(biz, req.user) });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
@@ -856,31 +1040,34 @@ async function startServer() {
     requirePermission('purchases'),
     async (req: AuthedRequest, res) => {
       try {
+        const biz = getReqBiz(req);
         const purchase = await withBusinessLock(() =>
-          returnPurchase(dbState, req.user!, {
+          returnPurchase(biz, req.user!, {
             purchaseId: String(req.params.id),
             reason: String(req.body?.reason || ''),
             operationId: String(req.body?.operationId || generateId('op_pret')),
           })
         );
-        res.json({ purchase, state: dbState });
+        res.json({ purchase, state: sanitizeStateForUser(biz, req.user) });
       } catch (err) {
         res.status(400).json({ error: (err as Error).message });
       }
     }
   );
 
-  // Sales, Invoice Numbering, Credit Notes & Dealer Stock
   app.get('/api/sales/next-number', requireAuth, requirePermission('billing'), (req: AuthedRequest, res) => {
+    const biz = getReqBiz(req);
     const series = (req.query.series as 'GST' | 'NON_GST' | 'OWNER_NON_GST') || 'GST';
-    res.json({ invoiceNumber: getNextInvoiceNumberPreview(dbState, series) });
+    res.json({ invoiceNumber: getNextInvoiceNumberPreview(biz, series) });
   });
 
   app.post('/api/sales', requireAuth, requirePermission('billing'), async (req: AuthedRequest, res) => {
     try {
+      const biz = getReqBiz(req);
       const out = await withBusinessLock(() =>
-        processSaleInvoice(dbState, req.user!, {
+        processSaleInvoice(biz, req.user!, {
           operationId: String(req.body?.operationId || generateId('op_inv')),
+          draftId: req.body?.draftId ? String(req.body.draftId) : undefined,
           branchId: req.user!.branchId || DEFAULT_BRANCH_ID,
           customerId: String(req.body?.customerId || ''),
           invoiceType: req.body?.invoiceType === 'NON_GST' ? 'NON_GST' : 'GST',
@@ -903,7 +1090,7 @@ async function startServer() {
           items: Array.isArray(req.body?.items) ? req.body.items : [],
         })
       );
-      res.status(201).json({ ...out, state: sanitizeStateForUser(dbState, req.user) });
+      res.status(201).json({ ...out, state: sanitizeStateForUser(biz, req.user) });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
@@ -911,8 +1098,9 @@ async function startServer() {
 
   app.post('/api/credit-notes', requireAuth, requirePermission('billing'), async (req: AuthedRequest, res) => {
     try {
+      const biz = getReqBiz(req);
       const out = await withBusinessLock(() =>
-        createCreditNote(dbState, req.user!, {
+        createCreditNote(biz, req.user!, {
           operationId: String(req.body?.operationId || generateId('op_cn')),
           branchId: req.user!.branchId || DEFAULT_BRANCH_ID,
           customerId: String(req.body?.customerId || ''),
@@ -929,7 +1117,7 @@ async function startServer() {
           refundAmount: req.body?.refundAmount !== undefined ? Number(req.body.refundAmount) : undefined,
         })
       );
-      res.status(201).json({ ...out, state: sanitizeStateForUser(dbState, req.user) });
+      res.status(201).json({ ...out, state: sanitizeStateForUser(biz, req.user) });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
@@ -937,8 +1125,9 @@ async function startServer() {
 
   app.post('/api/dealer/dispatch', requireAuth, requirePermission('stock'), async (req: AuthedRequest, res) => {
     try {
+      const biz = getReqBiz(req);
       const out = await withBusinessLock(() =>
-        dispatchStockToDealer(dbState, req.user!, {
+        dispatchStockToDealer(biz, req.user!, {
           operationId: String(req.body?.operationId || generateId('op_dlr')),
           branchId: req.user!.branchId || DEFAULT_BRANCH_ID,
           dealerId: String(req.body?.dealerId || ''),
@@ -954,7 +1143,7 @@ async function startServer() {
           terms: req.body?.terms ? String(req.body.terms) : undefined,
         })
       );
-      res.status(201).json({ ...out, state: sanitizeStateForUser(dbState, req.user) });
+      res.status(201).json({ ...out, state: sanitizeStateForUser(biz, req.user) });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
@@ -962,8 +1151,9 @@ async function startServer() {
 
   app.post('/api/dealer/:assignmentId/return', requireAuth, requirePermission('stock'), async (req: AuthedRequest, res) => {
     try {
+      const biz = getReqBiz(req);
       const assignment = await withBusinessLock(() =>
-        returnDealerStock(dbState, req.user!, {
+        returnDealerStock(biz, req.user!, {
           operationId: String(req.body?.operationId || generateId('op_dret')),
           assignmentId: String(req.params.assignmentId),
           returnQuantity: req.body?.returnQuantity !== undefined ? Number(req.body.returnQuantity) : undefined,
@@ -971,7 +1161,7 @@ async function startServer() {
           reason: req.body?.reason ? String(req.body.reason) : undefined,
         })
       );
-      res.json({ assignment, state: sanitizeStateForUser(dbState, req.user) });
+      res.json({ assignment, state: sanitizeStateForUser(biz, req.user) });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
@@ -983,28 +1173,30 @@ async function startServer() {
     requirePermission('billing'),
     async (req: AuthedRequest, res) => {
       try {
+        const biz = getReqBiz(req);
         const invoice = await withBusinessLock(() =>
-          reverseSaleInvoice(dbState, req.user!, {
+          reverseSaleInvoice(biz, req.user!, {
             invoiceId: String(req.params.id),
             mode: req.body?.mode === 'RETURN' ? 'RETURN' : 'CANCEL',
             reason: String(req.body?.reason || ''),
             operationId: String(req.body?.operationId || generateId('op_rev')),
           })
         );
-        res.json({ invoice, state: dbState });
+        res.json({ invoice, state: sanitizeStateForUser(biz, req.user) });
       } catch (err) {
         res.status(400).json({ error: (err as Error).message });
       }
     }
   );
 
-  // Money Management (Expenses + Owner-Authorized Withdrawals)
   app.post('/api/money', requireAuth, requirePermission('money'), async (req: AuthedRequest, res) => {
     try {
+      const biz = getReqBiz(req);
       const category = req.body?.category;
       let ownerAuthorized = false;
       if (category === 'Owner Withdrawal') {
         const verification = await verifyOwnerSecret(
+          biz,
           String(req.body?.ownerPassword || ''),
           req.body?.ownerEmail || req.user?.email
         );
@@ -1018,7 +1210,7 @@ async function startServer() {
       }
 
       const out = await withBusinessLock(() =>
-        recordMoneyTransaction(dbState, req.user!, {
+        recordMoneyTransaction(biz, req.user!, {
           operationId: String(req.body?.operationId || generateId('op_mon')),
           branchId: req.user!.branchId || DEFAULT_BRANCH_ID,
           date: String(req.body?.date || ''),
@@ -1033,49 +1225,53 @@ async function startServer() {
           description: String(req.body?.description || ''),
         })
       );
-      res.status(201).json({ ...out, state: sanitizeStateForUser(dbState, req.user) });
+      res.status(201).json({ ...out, state: sanitizeStateForUser(biz, req.user) });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
   });
 
-  // Owner Security Credential Configuration (Hashed with scrypt, never plain-text in RTDB)
   app.post('/api/settings/owner-security', requireAuth, requireOwner, async (req: AuthedRequest, res) => {
     try {
+      const biz = getReqBiz(req);
       const currentSecret = String(req.body?.currentPassword || '');
       const newPasscode = String(req.body?.newPasscode || '').trim();
       if (newPasscode.length < 4) {
         res.status(400).json({ error: 'New owner authorization passcode must be at least 4 characters.' });
         return;
       }
-      const check = await verifyOwnerSecret(currentSecret, req.user?.email);
+      const check = await verifyOwnerSecret(biz, currentSecret, req.user?.email);
       if (!check.ok) {
         res.status(403).json({ error: 'Current owner password / authorization credential is incorrect.' });
         return;
       }
       await withBusinessLock(() => {
-        ownerSecurityCredential = hashPassword(newPasscode);
-        dbState.settings.ownerAuthConfigured = true;
-        dbState.settings.updatedAt = Date.now();
-        appendAuditLog(dbState, req.user!, {
+        const hashed = hashPassword(newPasscode);
+        ownerSecurityByBusiness.set(biz.profile.id, hashed);
+        if (biz.profile.id === dbState.profile.id) {
+          ownerSecurityCredential = hashed;
+        }
+        biz.settings.ownerAuthConfigured = true;
+        biz.settings.updatedAt = Date.now();
+        appendAuditLog(biz, req.user!, {
           action: 'OWNER_SECURITY_UPDATED',
           entityType: 'settings',
-          entityId: dbState.profile.id,
+          entityId: biz.profile.id,
           summary: 'Owner updated protected authorization credential (stored scrypt-hashed on server)',
           branchId: DEFAULT_BRANCH_ID,
         });
       });
-      res.json({ configured: true, state: sanitizeStateForUser(dbState, req.user) });
+      res.json({ configured: true, state: sanitizeStateForUser(biz, req.user) });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
   });
 
-  // Add Cash / Bank Balance
   app.post('/api/money/add-balance', requireAuth, requirePermission('money'), async (req: AuthedRequest, res) => {
     try {
+      const biz = getReqBiz(req);
       const out = await withBusinessLock(() =>
-        addCashAndBankBalances(dbState, req.user!, {
+        addCashAndBankBalances(biz, req.user!, {
           operationId: String(req.body?.operationId || generateId('op_cb')),
           branchId: req.user!.branchId || DEFAULT_BRANCH_ID,
           date: String(req.body?.date || todayISO()),
@@ -1085,21 +1281,21 @@ async function startServer() {
           description: req.body?.description ? String(req.body?.description) : undefined,
         })
       );
-      res.status(200).json({ ...out, state: dbState });
+      res.status(200).json({ ...out, state: sanitizeStateForUser(biz, req.user) });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
   });
 
-  // Daily Closing
   app.post(
     '/api/daily-closing',
     requireAuth,
     requirePermission('money'),
     async (req: AuthedRequest, res) => {
       try {
+        const biz = getReqBiz(req);
         const closing = await withBusinessLock(() =>
-          submitDailyClosing(dbState, req.user!, {
+          submitDailyClosing(biz, req.user!, {
             operationId: String(req.body?.operationId || generateId('op_cls')),
             branchId: req.user!.branchId || DEFAULT_BRANCH_ID,
             date: String(req.body?.date || ''),
@@ -1108,18 +1304,18 @@ async function startServer() {
             explanation: req.body?.explanation ? String(req.body.explanation) : undefined,
           })
         );
-        res.status(201).json({ closing, state: dbState });
+        res.status(201).json({ closing, state: sanitizeStateForUser(biz, req.user) });
       } catch (err) {
         res.status(400).json({ error: (err as Error).message });
       }
     }
   );
 
-  // Opening Balance Import (Owner only)
   app.post('/api/opening-import', requireAuth, requireOwner, async (req: AuthedRequest, res) => {
     try {
+      const biz = getReqBiz(req);
       const out = await withBusinessLock(() =>
-        importOpeningBalances(dbState, req.user!, {
+        importOpeningBalances(biz, req.user!, {
           operationId: String(req.body?.operationId || generateId('op_open')),
           branchId: req.user!.branchId || DEFAULT_BRANCH_ID,
           date: String(req.body?.date || ''),
@@ -1130,39 +1326,39 @@ async function startServer() {
           parties: Array.isArray(req.body?.parties) ? req.body.parties : [],
         })
       );
-      res.status(201).json({ ...out, state: dbState });
+      res.status(201).json({ ...out, state: sanitizeStateForUser(biz, req.user) });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
   });
 
-  // Business Settings & Branch (Owner only)
   app.patch('/api/settings', requireAuth, requireOwner, async (req: AuthedRequest, res) => {
     try {
+      const biz = getReqBiz(req);
       await withBusinessLock(() => {
         const now = Date.now();
         if (req.body?.profile) {
-          dbState.profile = {
-            ...dbState.profile,
-            businessName: String(req.body.profile.businessName || dbState.profile.businessName),
+          biz.profile = {
+            ...biz.profile,
+            businessName: String(req.body.profile.businessName || biz.profile.businessName),
             proprietorName:
               req.body.profile.proprietorName !== undefined
                 ? String(req.body.profile.proprietorName)
-                : dbState.profile.proprietorName,
-            address: String(req.body.profile.address || dbState.profile.address),
-            mobile: String(req.body.profile.mobile || dbState.profile.mobile),
-            email: String(req.body.profile.email || dbState.profile.email),
-            gstin: String(req.body.profile.gstin || dbState.profile.gstin).toUpperCase(),
-            state: String(req.body.profile.state || dbState.profile.state),
-            stateCode: String(req.body.profile.stateCode || dbState.profile.stateCode),
+                : biz.profile.proprietorName,
+            address: String(req.body.profile.address || biz.profile.address),
+            mobile: String(req.body.profile.mobile || biz.profile.mobile),
+            email: String(req.body.profile.email || biz.profile.email),
+            gstin: String(req.body.profile.gstin || biz.profile.gstin).toUpperCase(),
+            state: String(req.body.profile.state || biz.profile.state),
+            stateCode: String(req.body.profile.stateCode || biz.profile.stateCode),
             updatedAt: now,
             updatedBy: req.user!.uid,
           };
         }
         if (req.body?.branch) {
-          const primary = dbState.branches[DEFAULT_BRANCH_ID];
+          const primary = biz.branches[DEFAULT_BRANCH_ID];
           if (primary) {
-            dbState.branches[DEFAULT_BRANCH_ID] = {
+            biz.branches[DEFAULT_BRANCH_ID] = {
               ...primary,
               branchName: String(req.body.branch.branchName || primary.branchName),
               address: String(req.body.branch.address || primary.address),
@@ -1173,51 +1369,66 @@ async function startServer() {
           }
         }
         if (req.body?.settings) {
-          dbState.settings = {
-            ...dbState.settings,
-            financialYear: String(req.body.settings.financialYear || dbState.settings.financialYear),
+          biz.settings = {
+            ...biz.settings,
+            financialYear: String(req.body.settings.financialYear || biz.settings.financialYear),
             gstInvoicePrefix: String(
-              req.body.settings.gstInvoicePrefix || dbState.settings.gstInvoicePrefix
+              req.body.settings.gstInvoicePrefix || biz.settings.gstInvoicePrefix
             ),
             nonGstInvoicePrefix: String(
-              req.body.settings.nonGstInvoicePrefix || dbState.settings.nonGstInvoicePrefix
+              req.body.settings.nonGstInvoicePrefix || biz.settings.nonGstInvoicePrefix
             ),
             ownerNonGstPrefix: String(
-              req.body.settings.ownerNonGstPrefix || dbState.settings.ownerNonGstPrefix || 'OWN/2026-27/'
+              req.body.settings.ownerNonGstPrefix || biz.settings.ownerNonGstPrefix || 'OWN/2026-27/'
             ),
-            purchasePrefix: String(req.body.settings.purchasePrefix || dbState.settings.purchasePrefix),
+            customBillTypes: Array.isArray(req.body.settings.customBillTypes)
+              ? req.body.settings.customBillTypes
+              : biz.settings.customBillTypes,
+            purchasePrefix: String(req.body.settings.purchasePrefix || biz.settings.purchasePrefix),
             creditNotePrefix: String(
-              req.body.settings.creditNotePrefix || dbState.settings.creditNotePrefix || 'CN/2026-27/'
+              req.body.settings.creditNotePrefix || biz.settings.creditNotePrefix || 'CN/2026-27/'
             ),
             defaultVehicleGstRate: Number(
-              req.body.settings.defaultVehicleGstRate ?? dbState.settings.defaultVehicleGstRate
+              req.body.settings.defaultVehicleGstRate ?? biz.settings.defaultVehicleGstRate
             ),
             defaultSpareGstRate: Number(
-              req.body.settings.defaultSpareGstRate ?? dbState.settings.defaultSpareGstRate
+              req.body.settings.defaultSpareGstRate ?? biz.settings.defaultSpareGstRate
+            ),
+            seriesCounters: req.body.settings.seriesCounters || biz.settings.seriesCounters,
+            nextGstInvoiceNumber: Number(
+              req.body.settings.nextGstInvoiceNumber ?? biz.settings.nextGstInvoiceNumber
+            ),
+            nextNonGstInvoiceNumber: Number(
+              req.body.settings.nextNonGstInvoiceNumber ?? biz.settings.nextNonGstInvoiceNumber
+            ),
+            nextOwnerNonGstInvoiceNumber: Number(
+              req.body.settings.nextOwnerNonGstInvoiceNumber ??
+                biz.settings.nextOwnerNonGstInvoiceNumber
             ),
             allowNegativeStock: Boolean(
-              req.body.settings.allowNegativeStock ?? dbState.settings.allowNegativeStock
+              req.body.settings.allowNegativeStock ?? biz.settings.allowNegativeStock
             ),
             updatedAt: now,
           };
         }
-        appendAuditLog(dbState, req.user!, {
+        appendAuditLog(biz, req.user!, {
           action: 'SETTINGS_UPDATED',
           entityType: 'settings',
-          entityId: dbState.profile.id,
-          summary: 'Updated business profile, branch, or financial configuration',
+          entityId: biz.profile.id,
+          summary: 'Updated business profile, branch details, and GST numbering rules',
           branchId: DEFAULT_BRANCH_ID,
         });
       });
-      res.json({ state: dbState });
+      res.json({ state: sanitizeStateForUser(biz, req.user) });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
   });
 
-  // Staff User Management (Owner only — never allow self-elevation to owner)
+  // Dealership Staff Management (strictly scoped to caller's own businessId!)
   app.post('/api/users', requireAuth, requireOwner, async (req: AuthedRequest, res) => {
     try {
+      const biz = getReqBiz(req);
       const user = await withBusinessLock(() => {
         const email = String(req.body?.email || '').trim().toLowerCase();
         const name = String(req.body?.name || '').trim();
@@ -1233,12 +1444,12 @@ async function startServer() {
 
         const existingUid =
           credentialsByEmail.get(email)?.uid ||
-          Object.values(dbState.users).find((u) => u.email.toLowerCase() === email)?.uid;
-        const uid = req.body?.uid ? String(req.body.uid) : (existingUid || generateId('usr'));
+          Object.values(biz.users).find((u) => u.email.toLowerCase() === email)?.uid;
+        const uid = req.body?.uid ? String(req.body.uid) : existingUid || generateId('usr');
         const now = Date.now();
         const newUser: UserAccount = {
           uid,
-          businessId: dbState.profile.id,
+          businessId: biz.profile.id,
           branchId: DEFAULT_BRANCH_ID,
           name,
           email,
@@ -1253,11 +1464,11 @@ async function startServer() {
           createdAt: now,
           updatedAt: now,
         };
-        dbState.users[uid] = newUser;
+        biz.users[uid] = newUser;
         const { salt, hash } = hashPassword(password);
-        credentialsByEmail.set(email, { uid, salt, hash });
+        credentialsByEmail.set(email, { uid, businessId: biz.profile.id, salt, hash });
 
-        appendAuditLog(dbState, req.user!, {
+        appendAuditLog(biz, req.user!, {
           action: 'USER_CREATED',
           entityType: 'user',
           entityId: uid,
@@ -1266,7 +1477,7 @@ async function startServer() {
         });
         return newUser;
       });
-      res.status(201).json({ user, state: dbState });
+      res.status(201).json({ user, state: sanitizeStateForUser(biz, req.user) });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
@@ -1274,8 +1485,9 @@ async function startServer() {
 
   app.patch('/api/users/:uid', requireAuth, requireOwner, async (req: AuthedRequest, res) => {
     try {
+      const biz = getReqBiz(req);
       const updated = await withBusinessLock(() => {
-        const target = dbState.users[String(req.params.uid)];
+        const target = biz.users[String(req.params.uid)];
         if (!target) throw new Error('User not found.');
         if (target.role === 'owner' && req.body?.status === 'inactive') {
           throw new Error('Cannot deactivate the primary owner account.');
@@ -1291,13 +1503,13 @@ async function startServer() {
         }
         if (req.body?.status && target.role !== 'owner') {
           target.status = req.body.status === 'inactive' ? 'inactive' : 'active';
-          if (target.status === 'inactive') revokeAllSessionsForUid(target.uid);
+          if (target.status === 'inactive') revokeAllSessionsForUid(target.uid, biz.profile.id);
         }
         if (req.body?.maxConcurrentLogins !== undefined) {
           target.maxConcurrentLogins = sanitizeMaxLogins(req.body.maxConcurrentLogins);
         }
         target.updatedAt = Date.now();
-        appendAuditLog(dbState, req.user!, {
+        appendAuditLog(biz, req.user!, {
           action: 'USER_UPDATED',
           entityType: 'user',
           entityId: target.uid,
@@ -1306,13 +1518,13 @@ async function startServer() {
         });
         return target;
       });
-      res.json({ user: updated, state: dbState });
+      res.json({ user: updated, state: sanitizeStateForUser(biz, req.user) });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
   });
 
-  // --- ADMIN ACCOUNT PROVISIONING, SUBSCRIPTION DATES, BILLING & LOGIN LIMITS ---
+  // --- ADMIN ACCOUNT PROVISIONING (Every new customer receives an isolated 0000 business!) ---
   app.post('/api/admin/accounts', requireAuth, requirePlatformAdmin, async (req: AuthedRequest, res) => {
     try {
       const account = await withBusinessLock(() => {
@@ -1358,14 +1570,25 @@ async function startServer() {
           notes: req.body?.notes ? String(req.body.notes) : undefined,
         });
 
-        const existingUid =
-          credentialsByEmail.get(email)?.uid ||
-          Object.values(dbState.users).find((u) => u.email.toLowerCase() === email)?.uid;
-        const uid = req.body?.uid ? String(req.body.uid) : existingUid || generateId('usr');
+        const existingMatch = findAccountAcrossTenants('', email);
+        const uid = req.body?.uid
+          ? String(req.body.uid)
+          : existingMatch?.user.uid || credentialsByEmail.get(email)?.uid || generateId('usr');
+        const requestedBizId = req.body?.businessId ? String(req.body.businessId).trim() : '';
+        const businessId =
+          requestedBizId &&
+          requestedBizId !== dbState.profile.id &&
+          requestedBizId !== DEFAULT_BUSINESS_ID &&
+          requestedBizId !== 'biz_voltedge_main'
+            ? requestedBizId
+            : existingMatch && existingMatch.businessId !== dbState.profile.id
+            ? existingMatch.businessId
+            : makeIsolatedBusinessId(uid);
+
         const now = Date.now();
         const newAccount: UserAccount = {
           uid,
-          businessId: dbState.profile.id,
+          businessId,
           branchId: DEFAULT_BRANCH_ID,
           name,
           email,
@@ -1374,27 +1597,42 @@ async function startServer() {
           permissions: { ...ROLE_DEFAULT_PERMISSIONS[role] },
           status: subscription.status === 'Suspended' ? 'inactive' : 'active',
           maxConcurrentLogins,
-          issuedPassword: password,
           subscription,
+          isPlatformAdmin: false,
           createdAt: now,
           updatedAt: now,
         };
 
-        dbState.users[uid] = newAccount;
+        // Initialize fresh zeroed-out isolated dealership workspace ("0000 in everything")
+        const isolatedState =
+          tenantStates.get(businessId) ||
+          createCustomerBusinessState({
+            businessId,
+            dealershipName,
+            ownerUser: newAccount,
+          });
+        isolatedState.users[uid] = newAccount;
+        isolatedState.profile.businessName = dealershipName;
+        isolatedState.profile.proprietorName = name;
+        isolatedState.profile.email = email;
+        if (newAccount.mobile) isolatedState.profile.mobile = newAccount.mobile;
+        tenantStates.set(businessId, isolatedState);
+
+        platformAccounts.set(uid, newAccount);
         const { salt, hash } = hashPassword(password);
-        credentialsByEmail.set(email, { uid, salt, hash });
+        credentialsByEmail.set(email, { uid, businessId, salt, hash });
 
         appendAuditLog(dbState, req.user!, {
           action: 'ADMIN_ACCOUNT_PROVISIONED',
           entityType: 'account',
           entityId: uid,
-          summary: `Provisioned ${dealershipName} (${email}) · Max logins: ${maxConcurrentLogins} · Due: ₹${subscription.amountDue}`,
+          summary: `Provisioned isolated dealership ${dealershipName} (${email}) [Tenant ${businessId}] · Max logins: ${maxConcurrentLogins}`,
           branchId: DEFAULT_BRANCH_ID,
         });
 
         return newAccount;
       });
-      res.status(201).json({ account, state: dbState });
+      res.status(201).json({ account, state: getAdminPortalState() });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
@@ -1405,15 +1643,15 @@ async function startServer() {
       const updated = await withBusinessLock(() => {
         const paramUid = String(req.params.uid);
         const bodyEmail = String(req.body?.email || '').trim().toLowerCase();
-        let target = findAccountByUidOrEmail(paramUid, bodyEmail);
+        let match = findAccountAcrossTenants(paramUid, bodyEmail);
 
-        // If the account existed in Firebase RTDB but not yet in local server mirror, sync it in cleanly
-        if (!target && bodyEmail.includes('@')) {
+        if (!match && bodyEmail.includes('@')) {
           const now = Date.now();
-          const role = (String(req.body?.role || 'owner') as UserRole);
-          target = {
+          const role = String(req.body?.role || 'owner') as UserRole;
+          const businessId = makeIsolatedBusinessId(paramUid);
+          const created: UserAccount = {
             uid: paramUid,
-            businessId: dbState.profile.id,
+            businessId,
             branchId: DEFAULT_BRANCH_ID,
             name: String(req.body?.name || bodyEmail.split('@')[0]).trim(),
             email: bodyEmail,
@@ -1422,13 +1660,22 @@ async function startServer() {
             permissions: { ...ROLE_DEFAULT_PERMISSIONS[role] },
             status: 'active',
             maxConcurrentLogins: sanitizeMaxLogins(req.body?.maxConcurrentLogins ?? 2),
+            isPlatformAdmin: false,
             createdAt: now,
             updatedAt: now,
           };
-          dbState.users[paramUid] = target;
+          const freshState = createCustomerBusinessState({
+            businessId,
+            dealershipName: created.name,
+            ownerUser: created,
+          });
+          tenantStates.set(businessId, freshState);
+          platformAccounts.set(paramUid, created);
+          match = { user: created, businessId, state: freshState };
         }
 
-        if (!target) throw new Error('Account not found.');
+        if (!match) throw new Error('Account not found.');
+        const { user: target, businessId, state: targetBiz } = match;
 
         if (req.body?.name) target.name = String(req.body.name).trim();
         if (req.body?.mobile !== undefined) {
@@ -1439,27 +1686,34 @@ async function startServer() {
         }
         if (req.body?.status && target.uid !== req.user?.uid) {
           target.status = req.body.status === 'inactive' ? 'inactive' : 'active';
-          if (target.status === 'inactive') revokeAllSessionsForUid(target.uid);
-        }
-
-        const nextPassword = String(req.body?.password || '').trim();
-        if (nextPassword) {
-          if (nextPassword.length < 6) {
-            throw new Error('Password must be at least 6 characters.');
+          if (target.status === 'inactive') {
+            revokeAllSessionsForUid(target.uid, businessId);
           }
-          const { salt, hash } = hashPassword(nextPassword);
-          credentialsByEmail.set(target.email.toLowerCase(), { uid: target.uid, salt, hash });
-          target.issuedPassword = nextPassword;
         }
-
-        if (req.body?.subscription) {
-          const s = req.body.subscription;
+        if (req.body?.password && String(req.body.password).length >= 6) {
+          const newPw = String(req.body.password);
+          const { salt, hash } = hashPassword(newPw);
+          credentialsByEmail.set(target.email.toLowerCase(), {
+            uid: target.uid,
+            businessId,
+            salt,
+            hash,
+          });
+        }
+        if (req.body?.subscription && typeof req.body.subscription === 'object') {
+          const s = req.body.subscription as Record<string, unknown>;
+          const dName = String(
+            s.dealershipName ?? target.subscription?.dealershipName ?? target.name
+          );
           target.subscription = buildAccountSubscription({
-            dealershipName: String(
-              s.dealershipName ?? target.subscription?.dealershipName ?? target.name
+            dealershipName: dName,
+            planName: String(
+              s.planName ?? target.subscription?.planName ?? 'Standard EV Dealership ERP'
             ),
-            planName: String(s.planName ?? target.subscription?.planName ?? 'Standard EV ERP'),
-            billingCycle: s.billingCycle ?? target.subscription?.billingCycle ?? 'Monthly',
+            billingCycle:
+              (s.billingCycle as 'Monthly' | 'Quarterly' | 'Yearly') ??
+              target.subscription?.billingCycle ??
+              'Monthly',
             trialStartDate: String(
               s.trialStartDate ?? target.subscription?.trialStartDate ?? todayISO()
             ),
@@ -1490,17 +1744,21 @@ async function startServer() {
               s.amountDue !== undefined && s.amountDue !== ''
                 ? Number(s.amountDue)
                 : undefined,
-            status: s.status,
+            status: (s.status as never) ?? undefined,
             lastPaymentDate: target.subscription?.lastPaymentDate,
             paymentHistory: target.subscription?.paymentHistory,
             notes: s.notes !== undefined ? String(s.notes) : target.subscription?.notes,
           });
+          targetBiz.profile.businessName = dName;
           if (target.subscription.status === 'Suspended' && target.uid !== req.user?.uid) {
-            revokeAllSessionsForUid(target.uid);
+            revokeAllSessionsForUid(target.uid, businessId);
           }
         }
 
         target.updatedAt = Date.now();
+        targetBiz.users[target.uid] = target;
+        if (!target.isPlatformAdmin) platformAccounts.set(target.uid, target);
+
         appendAuditLog(dbState, req.user!, {
           action: 'ADMIN_ACCOUNT_UPDATED',
           entityType: 'account',
@@ -1511,7 +1769,7 @@ async function startServer() {
 
         return target;
       });
-      res.json({ account: updated, state: dbState });
+      res.json({ account: updated, state: getAdminPortalState() });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
@@ -1524,8 +1782,9 @@ async function startServer() {
     async (req: AuthedRequest, res) => {
       try {
         const updated = await withBusinessLock(() => {
-          const target = findAccountByUidOrEmail(String(req.params.uid), req.body?.email);
-          if (!target) throw new Error('Account not found.');
+          const match = findAccountAcrossTenants(String(req.params.uid), req.body?.email);
+          if (!match) throw new Error('Account not found.');
+          const { user: target, state: targetBiz } = match;
           if (!target.subscription) {
             throw new Error('This account does not have a subscription schedule configured yet.');
           }
@@ -1540,6 +1799,9 @@ async function startServer() {
             target.status = 'active';
           }
           target.updatedAt = Date.now();
+          targetBiz.users[target.uid] = target;
+          if (!target.isPlatformAdmin) platformAccounts.set(target.uid, target);
+
           appendAuditLog(dbState, req.user!, {
             action: 'ADMIN_PAYMENT_RECORDED',
             entityType: 'account',
@@ -1549,7 +1811,7 @@ async function startServer() {
           });
           return target;
         });
-        res.json({ account: updated, state: dbState });
+        res.json({ account: updated, state: getAdminPortalState() });
       } catch (err) {
         res.status(400).json({ error: (err as Error).message });
       }
@@ -1563,26 +1825,26 @@ async function startServer() {
     async (req: AuthedRequest, res) => {
       try {
         const revokedCount = await withBusinessLock(() => {
-          const target = findAccountByUidOrEmail(String(req.params.uid), req.body?.email);
-          if (!target) throw new Error('Account not found.');
-          const count = revokeAllSessionsForUid(target.uid);
+          const match = findAccountAcrossTenants(String(req.params.uid), req.body?.email);
+          if (!match) throw new Error('Account not found.');
+          const count = revokeAllSessionsForUid(match.user.uid, match.businessId);
           appendAuditLog(dbState, req.user!, {
             action: 'ADMIN_SESSIONS_REVOKED',
             entityType: 'account',
-            entityId: target.uid,
-            summary: `Revoked ${count} active session(s) for ${target.email}`,
+            entityId: match.user.uid,
+            summary: `Revoked ${count} active session(s) for ${match.user.email}`,
             branchId: DEFAULT_BRANCH_ID,
           });
           return count;
         });
-        res.json({ revokedCount, state: dbState });
+        res.json({ revokedCount, state: getAdminPortalState() });
       } catch (err) {
         res.status(400).json({ error: (err as Error).message });
       }
     }
   );
 
-  // Admin-only impersonation: lets Platform Admin inspect/operate any customer account cleanly
+  // Admin-only impersonation: signs into that EXACT customer's isolated business workspace!
   app.post(
     '/api/admin/accounts/:uid/impersonate',
     requireAuth,
@@ -1592,15 +1854,22 @@ async function startServer() {
         const result = await withBusinessLock(() => {
           const paramUid = String(req.params.uid);
           const bodyEmail = String(req.body?.email || '').trim().toLowerCase();
-          let target = findAccountByUidOrEmail(paramUid, bodyEmail);
+          let match = findAccountAcrossTenants(paramUid, bodyEmail);
 
-          if (!target && req.body?.account && bodyEmail.includes('@')) {
+          if (!match && req.body?.account && bodyEmail.includes('@')) {
             const incoming = req.body.account as Partial<UserAccount>;
             const role = (incoming.role || 'owner') as UserRole;
             const now = Date.now();
-            target = {
+            const businessId =
+              incoming.businessId &&
+              incoming.businessId !== dbState.profile.id &&
+              incoming.businessId !== DEFAULT_BUSINESS_ID &&
+              incoming.businessId !== 'biz_voltedge_main'
+                ? incoming.businessId
+                : makeIsolatedBusinessId(paramUid);
+            const created: UserAccount = {
               uid: paramUid,
-              businessId: dbState.profile.id,
+              businessId,
               branchId: DEFAULT_BRANCH_ID,
               name: String(incoming.name || bodyEmail.split('@')[0]),
               email: bodyEmail,
@@ -1614,11 +1883,22 @@ async function startServer() {
               createdAt: incoming.createdAt || now,
               updatedAt: now,
             };
-            dbState.users[paramUid] = target;
+            const freshBiz =
+              tenantStates.get(businessId) ||
+              createCustomerBusinessState({
+                businessId,
+                dealershipName: created.subscription?.dealershipName || created.name,
+                ownerUser: created,
+              });
+            freshBiz.users[paramUid] = created;
+            tenantStates.set(businessId, freshBiz);
+            platformAccounts.set(paramUid, created);
+            match = { user: created, businessId, state: freshBiz };
           }
 
-          if (!target) throw new Error('Customer account not found.');
-          const { token, sessionId } = issueToken(target.uid, 'Admin Impersonation', {
+          if (!match) throw new Error('Customer account not found.');
+          const { user: target, businessId, state: targetBiz } = match;
+          const { token, sessionId } = issueToken(target.uid, businessId, 'Admin Impersonation', {
             skipActiveSessionSlot: true,
           });
 
@@ -1626,12 +1906,17 @@ async function startServer() {
             action: 'ADMIN_IMPERSONATED_ACCOUNT',
             entityType: 'account',
             entityId: target.uid,
-            summary: `Platform Admin signed into customer view for ${target.email}`,
+            summary: `Platform Admin signed into isolated customer workspace [${businessId}] for ${target.email}`,
             branchId: DEFAULT_BRANCH_ID,
           });
 
-          const { issuedPassword: _hidden, ...safeTarget } = target;
-          return { token, sessionId, user: safeTarget };
+          const safeTarget = sanitizeUserAccount(target);
+          return {
+            token,
+            sessionId,
+            user: { ...safeTarget, isPlatformAdmin: false },
+            state: sanitizeStateForUser(targetBiz, { ...safeTarget, isPlatformAdmin: false }),
+          };
         });
         res.json(result);
       } catch (err) {
@@ -1640,7 +1925,6 @@ async function startServer() {
     }
   );
 
-  // Admin UPI QR Setup (Platform Admin only)
   app.put('/api/admin/upi-config', requireAuth, requirePlatformAdmin, async (req: AuthedRequest, res) => {
     try {
       const config = await withBusinessLock(() => {
@@ -1659,26 +1943,27 @@ async function startServer() {
         };
         dbState.adminUpiConfig = nextConfig;
         appendAuditLog(dbState, req.user!, {
-          action: 'ADMIN_UPI_CONFIG_UPDATED',
+          action: 'ADMIN_UPI_UPDATED',
           entityType: 'upi_config',
-          entityId: 'admin_upi',
-          summary: `Configured Admin UPI QR receiving ID: ${upiId} (${payeeName})`,
+          entityId: upiId,
+          summary: `Updated Platform UPI receiving ID to ${upiId} (${payeeName})`,
           branchId: DEFAULT_BRANCH_ID,
         });
         return nextConfig;
       });
-      res.json({ adminUpiConfig: config, state: dbState });
+      res.json({ adminUpiConfig: config, state: getAdminPortalState() });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
   });
 
-  // Customer-side subscription package switch (does NOT self-activate; payment requires Admin approval)
   app.post('/api/subscription/select-plan', requireAuth, async (req: AuthedRequest, res) => {
     try {
+      const biz = getReqBiz(req);
       const updatedUser = await withBusinessLock(() => {
-        const target = findAccountByUidOrEmail(req.user!.uid, req.user!.email);
-        if (!target) throw new Error('Account not found.');
+        const match = findAccountAcrossTenants(req.user!.uid, req.user!.email);
+        if (!match) throw new Error('Account not found.');
+        const { user: target, state: targetBiz } = match;
         if (!target.subscription) {
           throw new Error('No subscription schedule is assigned to this account yet.');
         }
@@ -1688,15 +1973,16 @@ async function startServer() {
           throw new Error('Please select Monthly, Quarterly, or Yearly billing cycle.');
         }
 
-        // Security: customers can only switch target cycle here; plan activation requires Admin approval
         target.subscription = selectCustomerSubscriptionPlan(target.subscription, cycle, {
           payNow: false,
           paymentDate: req.body?.paymentDate ? String(req.body.paymentDate) : todayISO(),
           recordedBy: target.email,
         });
         target.updatedAt = Date.now();
+        targetBiz.users[target.uid] = target;
+        if (!target.isPlatformAdmin) platformAccounts.set(target.uid, target);
 
-        appendAuditLog(dbState, req.user!, {
+        appendAuditLog(targetBiz, req.user!, {
           action: 'CUSTOMER_PLAN_SELECTED',
           entityType: 'account',
           entityId: target.uid,
@@ -1704,21 +1990,22 @@ async function startServer() {
           branchId: DEFAULT_BRANCH_ID,
         });
 
-        const { issuedPassword: _hidden, ...safeUser } = target;
+        const safeUser = sanitizeUserAccount(target);
         return safeUser;
       });
-      res.json({ user: updatedUser, state: sanitizeStateForUser(dbState, req.user) });
+      res.json({ user: updatedUser, state: sanitizeStateForUser(biz, req.user) });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
   });
 
-  // Customer submits UPI QR payment proof -> waits in Pending state until Platform Admin approves
   app.post('/api/subscription/submit-payment', requireAuth, async (req: AuthedRequest, res) => {
     try {
+      const biz = getReqBiz(req);
       const requestRecord = await withBusinessLock(() => {
-        const target = findAccountByUidOrEmail(req.user!.uid, req.user!.email);
-        if (!target) throw new Error('Account not found.');
+        const match = findAccountAcrossTenants(req.user!.uid, req.user!.email);
+        if (!match) throw new Error('Account not found.');
+        const { user: target } = match;
         if (!target.subscription) {
           throw new Error('No subscription schedule is assigned to this account yet.');
         }
@@ -1744,15 +2031,15 @@ async function startServer() {
           submittedDate: todayISO(),
         });
 
-        // Allow client-generated ID when synced with Firebase RTDB to avoid duplicates
         if (req.body?.requestId && typeof req.body.requestId === 'string') {
           pendingReq.id = req.body.requestId.slice(0, 80);
         }
 
         if (!dbState.subscriptionPaymentRequests) dbState.subscriptionPaymentRequests = {};
         dbState.subscriptionPaymentRequests[pendingReq.id] = pendingReq;
+        if (!biz.subscriptionPaymentRequests) biz.subscriptionPaymentRequests = {};
+        biz.subscriptionPaymentRequests[pendingReq.id] = pendingReq;
 
-        // Add notification for Platform Admin
         const notifId = generateId('notif');
         dbState.notifications[notifId] = {
           id: notifId,
@@ -1775,13 +2062,12 @@ async function startServer() {
 
         return pendingReq;
       });
-      res.status(201).json({ request: requestRecord, state: sanitizeStateForUser(dbState, req.user) });
+      res.status(201).json({ request: requestRecord, state: sanitizeStateForUser(biz, req.user) });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
   });
 
-  // Platform Admin approves customer payment -> ONLY NOW does the customer's plan start/activate
   app.post(
     '/api/admin/payment-requests/:id/approve',
     requireAuth,
@@ -1792,20 +2078,20 @@ async function startServer() {
           const reqId = String(req.params.id);
           if (!dbState.subscriptionPaymentRequests) dbState.subscriptionPaymentRequests = {};
           let existingReq = dbState.subscriptionPaymentRequests[reqId];
-
           if (!existingReq && req.body?.request) {
             existingReq = req.body.request;
           }
           if (!existingReq) throw new Error('Payment approval request not found.');
 
-          const target = findAccountByUidOrEmail(existingReq.uid, existingReq.email);
-          if (!target || !target.subscription) {
+          const match = findAccountAcrossTenants(existingReq.uid, existingReq.email);
+          if (!match || !match.user.subscription) {
             throw new Error('Customer account or subscription record not found.');
           }
+          const { user: target, state: targetBiz } = match;
 
           const { subscription: activatedSub, request: approvedReq } =
             approveSubscriptionPaymentRequest(
-              target.subscription,
+              target.subscription!,
               existingReq,
               req.user!.email,
               todayISO()
@@ -1814,6 +2100,10 @@ async function startServer() {
           target.subscription = activatedSub;
           if (target.status === 'inactive') target.status = 'active';
           target.updatedAt = Date.now();
+          targetBiz.users[target.uid] = target;
+          if (!targetBiz.subscriptionPaymentRequests) targetBiz.subscriptionPaymentRequests = {};
+          targetBiz.subscriptionPaymentRequests[approvedReq.id] = approvedReq;
+          if (!target.isPlatformAdmin) platformAccounts.set(target.uid, target);
           dbState.subscriptionPaymentRequests[approvedReq.id] = approvedReq;
 
           appendAuditLog(dbState, req.user!, {
@@ -1826,14 +2116,13 @@ async function startServer() {
 
           return { request: approvedReq, account: target };
         });
-        res.json({ ...result, state: dbState });
+        res.json({ ...result, state: getAdminPortalState() });
       } catch (err) {
         res.status(400).json({ error: (err as Error).message });
       }
     }
   );
 
-  // Platform Admin rejects customer payment -> plan does NOT start
   app.post(
     '/api/admin/payment-requests/:id/reject',
     requireAuth,
@@ -1856,6 +2145,14 @@ async function startServer() {
           );
           dbState.subscriptionPaymentRequests[updatedReq.id] = updatedReq;
 
+          const match = findAccountAcrossTenants(existingReq.uid, existingReq.email);
+          if (match) {
+            if (!match.state.subscriptionPaymentRequests) {
+              match.state.subscriptionPaymentRequests = {};
+            }
+            match.state.subscriptionPaymentRequests[updatedReq.id] = updatedReq;
+          }
+
           appendAuditLog(dbState, req.user!, {
             action: 'ADMIN_PAYMENT_REJECTED',
             entityType: 'payment_request',
@@ -1866,23 +2163,24 @@ async function startServer() {
 
           return updatedReq;
         });
-        res.json({ request: rejected, state: dbState });
+        res.json({ request: rejected, state: getAdminPortalState() });
       } catch (err) {
         res.status(400).json({ error: (err as Error).message });
       }
     }
   );
 
-  app.post('/api/notifications/read-all', requireAuth, (_req, res) => {
-    for (const n of Object.values(dbState.notifications)) {
+  app.post('/api/notifications/read-all', requireAuth, (req: AuthedRequest, res) => {
+    const biz = getReqBiz(req);
+    for (const n of Object.values(biz.notifications)) {
       n.read = true;
     }
-    res.json({ state: dbState });
+    saveLocalState();
+    res.json({ state: sanitizeStateForUser(biz, req.user) });
   });
 
   const httpServer = http.createServer(app);
 
-  // Vite dev middleware or static production build
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
       server: {
