@@ -20,6 +20,7 @@ import {
   RefreshCw,
   Search,
   ShieldCheck,
+  Trash2,
   UserCheck,
   X,
   XCircle,
@@ -520,6 +521,27 @@ export function AdminPortalPage() {
         'info',
         `${acc.email} is now ${nextStatus === 'active' ? 'enabled' : 'disabled'}.`
       );
+    } catch (err) {
+      notify('error', (err as Error).message);
+    }
+  };
+
+  const handleDeleteAccount = async (acc: UserAccount) => {
+    if (acc.isPlatformAdmin || acc.uid === user?.uid) return;
+    const confirmed = window.confirm(
+      `Delete account "${acc.subscription?.dealershipName || acc.name}" (${acc.email})? This removes their access from the Admin Portal.`
+    );
+    if (!confirmed) return;
+    try {
+      const res = (await erpClient.deleteAccount(acc.uid, acc.email, acc.businessId)) as {
+        state?: BusinessDatabaseState;
+      };
+      if (res.state) setStateDirectly(res.state);
+      if (editingAccount?.uid === acc.uid) {
+        setEditingAccount(null);
+        setForm(getDefaultAccountForm());
+      }
+      notify('success', `Account ${acc.email} deleted.`);
     } catch (err) {
       notify('error', (err as Error).message);
     }
@@ -1656,13 +1678,25 @@ export function AdminPortalPage() {
                             <span>Edit</span>
                           </Button>
                           {acc.uid !== user.uid && (
-                            <Button
-                              size="sm"
-                              variant="ghost"
-                              onClick={() => handleToggleAccountStatus(acc)}
-                            >
-                              {acc.status === 'active' ? 'Disable' : 'Enable'}
-                            </Button>
+                            <>
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                onClick={() => handleToggleAccountStatus(acc)}
+                              >
+                                {acc.status === 'active' ? 'Disable' : 'Enable'}
+                              </Button>
+                              {!acc.isPlatformAdmin && (
+                                <Button
+                                  size="sm"
+                                  variant="ghost"
+                                  aria-label={`Delete account ${acc.email}`}
+                                  onClick={() => handleDeleteAccount(acc)}
+                                >
+                                  <Trash2 className="h-3.5 w-3.5 text-[#DC2626]" />
+                                </Button>
+                              )}
+                            </>
                           )}
                         </div>
                       </div>

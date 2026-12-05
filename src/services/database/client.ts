@@ -1980,6 +1980,31 @@ export const erpClient = {
     }
   },
 
+  async deleteAccount(uid: string, email?: string, businessId?: string) {
+    if (isFirebaseConfigured) {
+      const services = getFirebaseServices();
+      if (services && services.auth.currentUser) {
+        const match = await findRtdbUserRecord(uid, email, businessId);
+        const targetKey = match?.key || uid;
+        const targetBizId = match?.businessId || businessId;
+        await remove(ref(services.rtdb, `platformAccounts/${targetKey}`)).catch(() => {});
+        await remove(ref(services.rtdb, `userDirectory/${targetKey}`)).catch(() => {});
+        if (targetBizId && targetBizId !== DEFAULT_BUSINESS_ID) {
+          await remove(ref(services.rtdb, `businesses/${targetBizId}/users/${targetKey}`)).catch(() => {});
+        }
+        try {
+          return await apiRequest(`/api/admin/accounts/${uid}`, { method: 'DELETE' });
+        } catch (apiErr) {
+          if (currentMode === 'firebase' || isStaticApiUnavailable(apiErr)) {
+            return { ok: true, state: await this.getState() };
+          }
+          throw apiErr;
+        }
+      }
+    }
+    return apiRequest(`/api/admin/accounts/${uid}`, { method: 'DELETE' });
+  },
+
   async recordAccountPayment(
     uid: string,
     amount: number,

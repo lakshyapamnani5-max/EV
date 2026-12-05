@@ -2065,6 +2065,40 @@ async function startServer() {
     }
   });
 
+  app.delete('/api/admin/accounts/:uid', requireAuth, requirePlatformAdmin, async (req: AuthedRequest, res) => {
+    try {
+      await withBusinessLock(() => {
+        const paramUid = String(req.params.uid);
+        if (paramUid === req.user?.uid) {
+          throw new Error('Cannot delete your own active admin account.');
+        }
+        const match = findAccountAcrossTenants(paramUid);
+        if (!match) throw new Error('Account not found.');
+        const { user: target, businessId, state: targetBiz } = match;
+        if (target.isPlatformAdmin) {
+          throw new Error('Platform Admin accounts cannot be deleted.');
+        }
+        revokeAllSessionsForUid(target.uid, businessId);
+        delete targetBiz.users[target.uid];
+        platformAccounts.delete(target.uid);
+        credentialsByEmail.delete(target.email.toLowerCase());
+        if (businessId !== DEFAULT_BUSINESS_ID && Object.keys(targetBiz.users).length === 0) {
+          tenantStates.delete(businessId);
+        }
+        appendAuditLog(dbState, req.user!, {
+          action: 'ADMIN_ACCOUNT_DELETED',
+          entityType: 'account',
+          entityId: target.uid,
+          summary: `Deleted account ${target.email} [${businessId}]`,
+          branchId: DEFAULT_BRANCH_ID,
+        });
+      });
+      res.json({ ok: true, state: getAdminPortalState() });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
   app.post(
     '/api/admin/accounts/:uid/payment',
     requireAuth,
