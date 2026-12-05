@@ -39,6 +39,7 @@ import {
   downloadInvoicePDF,
   getInvoiceDocumentMeta,
 } from '../../utils/pdfInvoice';
+import { getNextInvoiceNumberPreview } from '../../services/billing/engine';
 import type {
   BusinessDatabaseState,
   InvoiceSeriesType,
@@ -551,7 +552,9 @@ export function BillingPage() {
     setNonGstSubSeries('NON_GST');
     setCustomSeriesId('');
     setTransactionType('REGULAR');
-    setCustomInvoiceNumber('');
+    setCustomInvoiceNumber(
+      state ? getNextInvoiceNumberPreview(state, 'GST') : ''
+    );
     setInvoiceDate(todayISO());
     setPaymentMethod('Cash');
     setPaidCash('0');
