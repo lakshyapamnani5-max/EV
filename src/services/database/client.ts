@@ -32,6 +32,8 @@ import {
   attachOrReplacePurchasePdf,
   createCreditNote,
   createParty,
+  deletePartyWithAuthorization,
+  deleteSaleInvoiceWithAuthorization,
   dispatchStockToDealer,
   getNextInvoiceNumberPreview,
   importOpeningBalances,
@@ -1245,6 +1247,58 @@ export const erpClient = {
       return { ...res, invoice: res.state.sales[createdId] };
     }
     return apiRequest('/api/sales', { method: 'POST', body: payload });
+  },
+
+  async deleteSale(payload: {
+    invoiceId: string;
+    operationId?: string;
+    ownerEmail: string;
+    ownerPassword: string;
+  }) {
+    if (currentMode === 'firebase') {
+      const authRes = await verifyFirebaseOwnerCredential(payload.ownerEmail, payload.ownerPassword);
+      return runFirebaseBusinessMutation((ws, actor) => {
+        const ownerUser = Object.values(ws.users || {}).find(
+          (u) => u.email.toLowerCase() === authRes.email && (u.role === 'owner' || u.isPlatformAdmin)
+        );
+        if (!ownerUser) {
+          throw new Error('Authenticated user does not hold an active Owner role.');
+        }
+        deleteSaleInvoiceWithAuthorization(ws, actor, {
+          invoiceId: payload.invoiceId,
+          operationId: payload.operationId || generateId('op_del_inv'),
+          ownerAuthorized: true,
+          authorizedByEmail: ownerUser.email,
+        });
+      });
+    }
+    return apiRequest('/api/sales/delete', { method: 'POST', body: payload });
+  },
+
+  async deleteParty(payload: {
+    partyId: string;
+    operationId?: string;
+    ownerEmail: string;
+    ownerPassword: string;
+  }) {
+    if (currentMode === 'firebase') {
+      const authRes = await verifyFirebaseOwnerCredential(payload.ownerEmail, payload.ownerPassword);
+      return runFirebaseBusinessMutation((ws, actor) => {
+        const ownerUser = Object.values(ws.users || {}).find(
+          (u) => u.email.toLowerCase() === authRes.email && (u.role === 'owner' || u.isPlatformAdmin)
+        );
+        if (!ownerUser) {
+          throw new Error('Authenticated user does not hold an active Owner role.');
+        }
+        deletePartyWithAuthorization(ws, actor, {
+          partyId: payload.partyId,
+          operationId: payload.operationId || generateId('op_del_pty'),
+          ownerAuthorized: true,
+          authorizedByEmail: ownerUser.email,
+        });
+      });
+    }
+    return apiRequest('/api/parties/delete', { method: 'POST', body: payload });
   },
 
   async createCreditNote(payload: Record<string, unknown>) {

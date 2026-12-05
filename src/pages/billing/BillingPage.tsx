@@ -74,7 +74,7 @@ interface PosCartLine {
 type PickerCategoryTab = 'Electric Vehicles' | 'Batteries' | 'Chargers' | 'Spare Parts' | 'Others';
 
 export function BillingPage() {
-  const { state, setStateDirectly, notify } = useErp();
+  const { user, state, setStateDirectly, notify } = useErp();
   const [searchParams, setSearchParams] = useSearchParams();
   const [view, setView] = useState<'list' | 'new'>('list');
   const [search, setSearch] = useState('');
@@ -144,6 +144,8 @@ export function BillingPage() {
     mode: 'CANCEL' | 'RETURN';
   } | null>(null);
   const [reverseReason, setReverseReason] = useState('');
+  const [deleteTarget, setDeleteTarget] = useState<SaleInvoiceRecord | null>(null);
+  const [deleteAuth, setDeleteAuth] = useState({ email: '', password: '' });
 
   const customBillTypes = state?.settings.customBillTypes || [];
   const activeCustomBillType = customBillTypes.find((bt) => bt.id === customSeriesId);
@@ -876,6 +878,27 @@ export function BillingPage() {
     }
   };
 
+  const handleDeleteInvoiceSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!deleteTarget) return;
+    setSubmitting(true);
+    try {
+      const res = (await erpClient.deleteSale({
+        invoiceId: deleteTarget.id,
+        ownerEmail: deleteAuth.email,
+        ownerPassword: deleteAuth.password,
+      })) as { state?: BusinessDatabaseState };
+      if (res.state) setStateDirectly(res.state);
+      notify('success', `Bill ${deleteTarget.invoiceNumber} and its amounts/stock impact deleted.`);
+      setDeleteTarget(null);
+      setDeleteAuth({ email: '', password: '' });
+    } catch (err) {
+      notify('error', (err as Error).message);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3 no-print">
@@ -1097,6 +1120,17 @@ export function BillingPage() {
                               </Button>
                             </>
                           )}
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            title="Delete Bill (Owner Password Protected)"
+                            onClick={() => {
+                              setDeleteTarget(inv);
+                              setDeleteAuth({ email: user?.email || '', password: '' });
+                            }}
+                          >
+                            <Trash2 className="h-3.5 w-3.5 text-[#DC2626]" />
+                          </Button>
                         </div>
                       </td>
                     </tr>
@@ -2783,6 +2817,46 @@ export function BillingPage() {
             </Button>
             <Button type="submit" variant="destructive" disabled={submitting}>
               {submitting ? 'Reversing...' : 'Confirm Reversal'}
+            </Button>
+          </div>
+        </form>
+      </DialogModal>
+
+      {/* Owner Password-Protected Delete Bill Modal */}
+      <DialogModal
+        open={Boolean(deleteTarget)}
+        onClose={() => setDeleteTarget(null)}
+        title={deleteTarget ? `Delete Bill ${deleteTarget.invoiceNumber}` : 'Delete Bill'}
+        description="Removes the bill and any associated payment, ledger, journal, and stock impact. Requires Owner password."
+        maxWidthClass="max-w-md"
+      >
+        <form onSubmit={handleDeleteInvoiceSubmit} className="space-y-4">
+          <div>
+            <Label htmlFor="del-inv-email">Owner Email</Label>
+            <Input
+              id="del-inv-email"
+              type="email"
+              required
+              value={deleteAuth.email}
+              onChange={(e) => setDeleteAuth({ ...deleteAuth, email: e.target.value })}
+            />
+          </div>
+          <div>
+            <Label htmlFor="del-inv-pass">Owner Password</Label>
+            <Input
+              id="del-inv-pass"
+              type="password"
+              required
+              value={deleteAuth.password}
+              onChange={(e) => setDeleteAuth({ ...deleteAuth, password: e.target.value })}
+            />
+          </div>
+          <div className="flex justify-end gap-2 pt-3 border-t border-[#E5E7EB]">
+            <Button type="button" variant="secondary" onClick={() => setDeleteTarget(null)}>
+              Cancel
+            </Button>
+            <Button type="submit" variant="destructive" disabled={submitting}>
+              {submitting ? 'Deleting...' : 'Confirm Delete Bill'}
             </Button>
           </div>
         </form>

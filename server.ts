@@ -24,6 +24,8 @@ import {
   attachOrReplacePurchasePdf,
   createCreditNote,
   createParty,
+  deletePartyWithAuthorization,
+  deleteSaleInvoiceWithAuthorization,
   dispatchStockToDealer,
   getNextInvoiceNumberPreview,
   importOpeningBalances,
@@ -1034,6 +1036,54 @@ async function startServer() {
     }
   });
 
+  app.post('/api/sales/delete', requireAuth, requireOwner, async (req: AuthedRequest, res) => {
+    try {
+      const biz = getReqBiz(req);
+      const ownerEmail = String(req.body?.ownerEmail || '').trim().toLowerCase();
+      const ownerPassword = String(req.body?.ownerPassword || '');
+      const cred = credentialsByEmail.get(ownerEmail);
+      if (!cred || !verifyPassword(ownerPassword, cred.salt, cred.hash)) {
+        res.status(403).json({ error: 'Invalid owner email or password.' });
+        return;
+      }
+      const out = await withBusinessLock(() =>
+        deleteSaleInvoiceWithAuthorization(biz, req.user!, {
+          invoiceId: String(req.body?.invoiceId || ''),
+          operationId: String(req.body?.operationId || generateId('op_del_inv')),
+          ownerAuthorized: true,
+          authorizedByEmail: ownerEmail,
+        })
+      );
+      res.json({ ...out, state: sanitizeStateForUser(biz, req.user) });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/parties/delete', requireAuth, requireOwner, async (req: AuthedRequest, res) => {
+    try {
+      const biz = getReqBiz(req);
+      const ownerEmail = String(req.body?.ownerEmail || '').trim().toLowerCase();
+      const ownerPassword = String(req.body?.ownerPassword || '');
+      const cred = credentialsByEmail.get(ownerEmail);
+      if (!cred || !verifyPassword(ownerPassword, cred.salt, cred.hash)) {
+        res.status(403).json({ error: 'Invalid owner email or password.' });
+        return;
+      }
+      const out = await withBusinessLock(() =>
+        deletePartyWithAuthorization(biz, req.user!, {
+          partyId: String(req.body?.partyId || ''),
+          operationId: String(req.body?.operationId || generateId('op_del_pty')),
+          ownerAuthorized: true,
+          authorizedByEmail: ownerEmail,
+        })
+      );
+      res.json({ ...out, state: sanitizeStateForUser(biz, req.user) });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
   app.post(
     '/api/purchases/:id/return',
     requireAuth,
@@ -1096,6 +1146,54 @@ async function startServer() {
     }
   });
 
+  app.post('/api/sales/delete', requireAuth, requireOwner, async (req: AuthedRequest, res) => {
+    try {
+      const biz = getReqBiz(req);
+      const ownerEmail = String(req.body?.ownerEmail || '').trim().toLowerCase();
+      const ownerPassword = String(req.body?.ownerPassword || '');
+      const cred = credentialsByEmail.get(ownerEmail);
+      if (!cred || !verifyPassword(ownerPassword, cred.salt, cred.hash)) {
+        res.status(403).json({ error: 'Invalid owner email or password.' });
+        return;
+      }
+      const out = await withBusinessLock(() =>
+        deleteSaleInvoiceWithAuthorization(biz, req.user!, {
+          invoiceId: String(req.body?.invoiceId || ''),
+          operationId: String(req.body?.operationId || generateId('op_del_inv')),
+          ownerAuthorized: true,
+          authorizedByEmail: ownerEmail,
+        })
+      );
+      res.json({ ...out, state: sanitizeStateForUser(biz, req.user) });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/parties/delete', requireAuth, requireOwner, async (req: AuthedRequest, res) => {
+    try {
+      const biz = getReqBiz(req);
+      const ownerEmail = String(req.body?.ownerEmail || '').trim().toLowerCase();
+      const ownerPassword = String(req.body?.ownerPassword || '');
+      const cred = credentialsByEmail.get(ownerEmail);
+      if (!cred || !verifyPassword(ownerPassword, cred.salt, cred.hash)) {
+        res.status(403).json({ error: 'Invalid owner email or password.' });
+        return;
+      }
+      const out = await withBusinessLock(() =>
+        deletePartyWithAuthorization(biz, req.user!, {
+          partyId: String(req.body?.partyId || ''),
+          operationId: String(req.body?.operationId || generateId('op_del_pty')),
+          ownerAuthorized: true,
+          authorizedByEmail: ownerEmail,
+        })
+      );
+      res.json({ ...out, state: sanitizeStateForUser(biz, req.user) });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
   app.post('/api/credit-notes', requireAuth, requirePermission('billing'), async (req: AuthedRequest, res) => {
     try {
       const biz = getReqBiz(req);
@@ -1123,6 +1221,54 @@ async function startServer() {
     }
   });
 
+  app.post('/api/sales/delete', requireAuth, requireOwner, async (req: AuthedRequest, res) => {
+    try {
+      const biz = getReqBiz(req);
+      const ownerEmail = String(req.body?.ownerEmail || '').trim().toLowerCase();
+      const ownerPassword = String(req.body?.ownerPassword || '');
+      const cred = credentialsByEmail.get(ownerEmail);
+      if (!cred || !verifyPassword(ownerPassword, cred.salt, cred.hash)) {
+        res.status(403).json({ error: 'Invalid owner email or password.' });
+        return;
+      }
+      const out = await withBusinessLock(() =>
+        deleteSaleInvoiceWithAuthorization(biz, req.user!, {
+          invoiceId: String(req.body?.invoiceId || ''),
+          operationId: String(req.body?.operationId || generateId('op_del_inv')),
+          ownerAuthorized: true,
+          authorizedByEmail: ownerEmail,
+        })
+      );
+      res.json({ ...out, state: sanitizeStateForUser(biz, req.user) });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/parties/delete', requireAuth, requireOwner, async (req: AuthedRequest, res) => {
+    try {
+      const biz = getReqBiz(req);
+      const ownerEmail = String(req.body?.ownerEmail || '').trim().toLowerCase();
+      const ownerPassword = String(req.body?.ownerPassword || '');
+      const cred = credentialsByEmail.get(ownerEmail);
+      if (!cred || !verifyPassword(ownerPassword, cred.salt, cred.hash)) {
+        res.status(403).json({ error: 'Invalid owner email or password.' });
+        return;
+      }
+      const out = await withBusinessLock(() =>
+        deletePartyWithAuthorization(biz, req.user!, {
+          partyId: String(req.body?.partyId || ''),
+          operationId: String(req.body?.operationId || generateId('op_del_pty')),
+          ownerAuthorized: true,
+          authorizedByEmail: ownerEmail,
+        })
+      );
+      res.json({ ...out, state: sanitizeStateForUser(biz, req.user) });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
   app.post('/api/dealer/dispatch', requireAuth, requirePermission('stock'), async (req: AuthedRequest, res) => {
     try {
       const biz = getReqBiz(req);
@@ -1144,6 +1290,54 @@ async function startServer() {
         })
       );
       res.status(201).json({ ...out, state: sanitizeStateForUser(biz, req.user) });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/sales/delete', requireAuth, requireOwner, async (req: AuthedRequest, res) => {
+    try {
+      const biz = getReqBiz(req);
+      const ownerEmail = String(req.body?.ownerEmail || '').trim().toLowerCase();
+      const ownerPassword = String(req.body?.ownerPassword || '');
+      const cred = credentialsByEmail.get(ownerEmail);
+      if (!cred || !verifyPassword(ownerPassword, cred.salt, cred.hash)) {
+        res.status(403).json({ error: 'Invalid owner email or password.' });
+        return;
+      }
+      const out = await withBusinessLock(() =>
+        deleteSaleInvoiceWithAuthorization(biz, req.user!, {
+          invoiceId: String(req.body?.invoiceId || ''),
+          operationId: String(req.body?.operationId || generateId('op_del_inv')),
+          ownerAuthorized: true,
+          authorizedByEmail: ownerEmail,
+        })
+      );
+      res.json({ ...out, state: sanitizeStateForUser(biz, req.user) });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/parties/delete', requireAuth, requireOwner, async (req: AuthedRequest, res) => {
+    try {
+      const biz = getReqBiz(req);
+      const ownerEmail = String(req.body?.ownerEmail || '').trim().toLowerCase();
+      const ownerPassword = String(req.body?.ownerPassword || '');
+      const cred = credentialsByEmail.get(ownerEmail);
+      if (!cred || !verifyPassword(ownerPassword, cred.salt, cred.hash)) {
+        res.status(403).json({ error: 'Invalid owner email or password.' });
+        return;
+      }
+      const out = await withBusinessLock(() =>
+        deletePartyWithAuthorization(biz, req.user!, {
+          partyId: String(req.body?.partyId || ''),
+          operationId: String(req.body?.operationId || generateId('op_del_pty')),
+          ownerAuthorized: true,
+          authorizedByEmail: ownerEmail,
+        })
+      );
+      res.json({ ...out, state: sanitizeStateForUser(biz, req.user) });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
@@ -1226,6 +1420,54 @@ async function startServer() {
         })
       );
       res.status(201).json({ ...out, state: sanitizeStateForUser(biz, req.user) });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/sales/delete', requireAuth, requireOwner, async (req: AuthedRequest, res) => {
+    try {
+      const biz = getReqBiz(req);
+      const ownerEmail = String(req.body?.ownerEmail || '').trim().toLowerCase();
+      const ownerPassword = String(req.body?.ownerPassword || '');
+      const cred = credentialsByEmail.get(ownerEmail);
+      if (!cred || !verifyPassword(ownerPassword, cred.salt, cred.hash)) {
+        res.status(403).json({ error: 'Invalid owner email or password.' });
+        return;
+      }
+      const out = await withBusinessLock(() =>
+        deleteSaleInvoiceWithAuthorization(biz, req.user!, {
+          invoiceId: String(req.body?.invoiceId || ''),
+          operationId: String(req.body?.operationId || generateId('op_del_inv')),
+          ownerAuthorized: true,
+          authorizedByEmail: ownerEmail,
+        })
+      );
+      res.json({ ...out, state: sanitizeStateForUser(biz, req.user) });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/parties/delete', requireAuth, requireOwner, async (req: AuthedRequest, res) => {
+    try {
+      const biz = getReqBiz(req);
+      const ownerEmail = String(req.body?.ownerEmail || '').trim().toLowerCase();
+      const ownerPassword = String(req.body?.ownerPassword || '');
+      const cred = credentialsByEmail.get(ownerEmail);
+      if (!cred || !verifyPassword(ownerPassword, cred.salt, cred.hash)) {
+        res.status(403).json({ error: 'Invalid owner email or password.' });
+        return;
+      }
+      const out = await withBusinessLock(() =>
+        deletePartyWithAuthorization(biz, req.user!, {
+          partyId: String(req.body?.partyId || ''),
+          operationId: String(req.body?.operationId || generateId('op_del_pty')),
+          ownerAuthorized: true,
+          authorizedByEmail: ownerEmail,
+        })
+      );
+      res.json({ ...out, state: sanitizeStateForUser(biz, req.user) });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
@@ -1327,6 +1569,54 @@ async function startServer() {
         })
       );
       res.status(201).json({ ...out, state: sanitizeStateForUser(biz, req.user) });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/sales/delete', requireAuth, requireOwner, async (req: AuthedRequest, res) => {
+    try {
+      const biz = getReqBiz(req);
+      const ownerEmail = String(req.body?.ownerEmail || '').trim().toLowerCase();
+      const ownerPassword = String(req.body?.ownerPassword || '');
+      const cred = credentialsByEmail.get(ownerEmail);
+      if (!cred || !verifyPassword(ownerPassword, cred.salt, cred.hash)) {
+        res.status(403).json({ error: 'Invalid owner email or password.' });
+        return;
+      }
+      const out = await withBusinessLock(() =>
+        deleteSaleInvoiceWithAuthorization(biz, req.user!, {
+          invoiceId: String(req.body?.invoiceId || ''),
+          operationId: String(req.body?.operationId || generateId('op_del_inv')),
+          ownerAuthorized: true,
+          authorizedByEmail: ownerEmail,
+        })
+      );
+      res.json({ ...out, state: sanitizeStateForUser(biz, req.user) });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/parties/delete', requireAuth, requireOwner, async (req: AuthedRequest, res) => {
+    try {
+      const biz = getReqBiz(req);
+      const ownerEmail = String(req.body?.ownerEmail || '').trim().toLowerCase();
+      const ownerPassword = String(req.body?.ownerPassword || '');
+      const cred = credentialsByEmail.get(ownerEmail);
+      if (!cred || !verifyPassword(ownerPassword, cred.salt, cred.hash)) {
+        res.status(403).json({ error: 'Invalid owner email or password.' });
+        return;
+      }
+      const out = await withBusinessLock(() =>
+        deletePartyWithAuthorization(biz, req.user!, {
+          partyId: String(req.body?.partyId || ''),
+          operationId: String(req.body?.operationId || generateId('op_del_pty')),
+          ownerAuthorized: true,
+          authorizedByEmail: ownerEmail,
+        })
+      );
+      res.json({ ...out, state: sanitizeStateForUser(biz, req.user) });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }

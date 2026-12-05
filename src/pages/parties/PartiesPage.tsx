@@ -9,6 +9,7 @@ import {
   EyeOff,
   RotateCcw,
   ReceiptText,
+  Trash2,
   Truck,
 } from 'lucide-react';
 import { useErp } from '../../contexts/ErpContext';
@@ -46,6 +47,8 @@ export function PartiesPage() {
   const [selectedPartyId, setSelectedPartyId] = useState<string | null>(null);
   const [statementTab, setStatementTab] = useState<StatementTab>('ledger');
   const [submitting, setSubmitting] = useState(false);
+  const [deletePartyTarget, setDeletePartyTarget] = useState<PartyRecord | null>(null);
+  const [deletePartyAuth, setDeletePartyAuth] = useState({ email: '', password: '' });
 
   // KYC Reveal (Owner / Manager only)
   const [revealedKyc, setRevealedKyc] = useState<CustomerKycRecord | null>(null);
@@ -158,6 +161,28 @@ export function PartiesPage() {
     setSelectedPartyId(party.id);
     setStatementTab(initialTab);
     setRevealedKyc(null);
+  };
+
+  const handleDeletePartySubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!deletePartyTarget) return;
+    setSubmitting(true);
+    try {
+      const res = (await erpClient.deleteParty({
+        partyId: deletePartyTarget.id,
+        ownerEmail: deletePartyAuth.email,
+        ownerPassword: deletePartyAuth.password,
+      })) as { state?: BusinessDatabaseState };
+      if (res.state) setStateDirectly(res.state);
+      if (selectedPartyId === deletePartyTarget.id) setSelectedPartyId(null);
+      notify('success', `Party "${deletePartyTarget.name}" and associated amounts deleted.`);
+      setDeletePartyTarget(null);
+      setDeletePartyAuth({ email: '', password: '' });
+    } catch (err) {
+      notify('error', (err as Error).message);
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const handleToggleRevealKyc = async () => {
@@ -512,6 +537,17 @@ export function PartiesPage() {
                               Pay
                             </Button>
                           )}
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            title="Delete Party (Owner Password Protected)"
+                            onClick={() => {
+                              setDeletePartyTarget(party);
+                              setDeletePartyAuth({ email: user?.email || '', password: '' });
+                            }}
+                          >
+                            <Trash2 className="h-3.5 w-3.5 text-[#DC2626]" />
+                          </Button>
                         </div>
                       </td>
                     </tr>
@@ -1302,6 +1338,46 @@ export function PartiesPage() {
             </div>
           </form>
         )}
+      </DialogModal>
+
+      {/* Owner Password-Protected Delete Party Modal */}
+      <DialogModal
+        open={Boolean(deletePartyTarget)}
+        onClose={() => setDeletePartyTarget(null)}
+        title={deletePartyTarget ? `Delete Party: ${deletePartyTarget.name}` : 'Delete Party'}
+        description="Deletes this party and removes any opening balance, ledger entries, and payments associated with them. Requires Owner password."
+        maxWidthClass="max-w-md"
+      >
+        <form onSubmit={handleDeletePartySubmit} className="space-y-4">
+          <div>
+            <Label htmlFor="del-pty-email">Owner Email</Label>
+            <Input
+              id="del-pty-email"
+              type="email"
+              required
+              value={deletePartyAuth.email}
+              onChange={(e) => setDeletePartyAuth({ ...deletePartyAuth, email: e.target.value })}
+            />
+          </div>
+          <div>
+            <Label htmlFor="del-pty-pass">Owner Password</Label>
+            <Input
+              id="del-pty-pass"
+              type="password"
+              required
+              value={deletePartyAuth.password}
+              onChange={(e) => setDeletePartyAuth({ ...deletePartyAuth, password: e.target.value })}
+            />
+          </div>
+          <div className="flex justify-end gap-2 pt-3 border-t border-[#E5E7EB]">
+            <Button type="button" variant="secondary" onClick={() => setDeletePartyTarget(null)}>
+              Cancel
+            </Button>
+            <Button type="submit" variant="destructive" disabled={submitting}>
+              {submitting ? 'Deleting...' : 'Confirm Delete Party'}
+            </Button>
+          </div>
+        </form>
       </DialogModal>
     </div>
   );

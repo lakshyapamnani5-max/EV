@@ -65,98 +65,6 @@
         "isPlatformAdmin": true,
         "createdAt": 1795863279362,
         "updatedAt": 1795863279362
-      },
-      "vS657z3iUCaHHhgZ7LiAwLyw3aw2": {
-        "uid": "vS657z3iUCaHHhgZ7LiAwLyw3aw2",
-        "businessId": "biz_voltedge_main",
-        "branchId": "br_main_showroom",
-        "name": "Minaish Kukreja",
-        "email": "smartmotors@drona.com",
-        "mobile": "965768386",
-        "role": "owner",
-        "permissions": {
-          "dashboard": true,
-          "billing": true,
-          "stock": true,
-          "purchases": true,
-          "parties": true,
-          "money": true,
-          "reports": true,
-          "settings": true
-        },
-        "status": "active",
-        "maxConcurrentLogins": 2,
-        "subscription": {
-          "dealershipName": "smartmotors",
-          "planName": "Standard EV Dealership ERP",
-          "billingCycle": "Quarterly",
-          "trialStartDate": "2026-11-28",
-          "trialEndDate": "2026-12-12",
-          "paymentPeriodStart": "2026-11-28",
-          "paymentPeriodEnd": "2027-02-28",
-          "yearlyPrice": 8500,
-          "quarterlyPrice": 2625,
-          "monthlyPrice": 1208,
-          "planAmount": 2625,
-          "amountPaid": 2625,
-          "amountDue": 0,
-          "status": "Active",
-          "lastPaymentDate": "2026-11-28",
-          "paymentHistory": [
-            {
-              "id": "subpay_mx0n2vtk_4tyv36",
-              "date": "2026-11-28",
-              "amount": 2625,
-              "billingCycle": "Quarterly",
-              "method": "UPI QR",
-              "reference": "UTR409812345678",
-              "recordedBy": "Approved by admin@drona.in"
-            }
-          ]
-        },
-        "createdAt": 1795865085500,
-        "updatedAt": 1795884192920,
-        "issuedPassword": "smart1234"
-      },
-      "g4XtV8RjxeR1KdhE6Rj1Lzmyq9j1": {
-        "uid": "g4XtV8RjxeR1KdhE6Rj1Lzmyq9j1",
-        "businessId": "biz_voltedge_main",
-        "branchId": "br_main_showroom",
-        "name": "Minaish Kukreja",
-        "email": "sm@drona.in",
-        "mobile": "965768386",
-        "role": "owner",
-        "permissions": {
-          "dashboard": true,
-          "billing": true,
-          "stock": true,
-          "purchases": true,
-          "parties": true,
-          "money": true,
-          "reports": true,
-          "settings": true
-        },
-        "status": "active",
-        "maxConcurrentLogins": 4,
-        "subscription": {
-          "amountDue": 8500,
-          "amountPaid": 0,
-          "billingCycle": "Yearly",
-          "dealershipName": "smartmotors",
-          "monthlyPrice": 1208,
-          "paymentPeriodEnd": "2027-12-15",
-          "paymentPeriodStart": "2026-12-15",
-          "planAmount": 8500,
-          "planName": "Standard EV Dealership ERP",
-          "quarterlyPrice": 2625,
-          "status": "Trial",
-          "trialEndDate": "2026-12-14",
-          "trialStartDate": "2026-11-30",
-          "yearlyPrice": 8500
-        },
-        "isPlatformAdmin": false,
-        "createdAt": 1796038758354,
-        "updatedAt": 1796303780393
       }
     },
     "vehicles": {},
@@ -503,6 +411,19 @@
         "actorRole": "owner",
         "summary": "Platform Admin signed into customer view for sm@drona.in",
         "createdAt": 1796303780397
+      },
+      "aud_mxaee9vo_5fnmm3": {
+        "id": "aud_mxaee9vo_5fnmm3",
+        "businessId": "biz_voltedge_main",
+        "branchId": "br_main_showroom",
+        "action": "ADMIN_IMPERSONATED_ACCOUNT",
+        "entityType": "account",
+        "entityId": "fYkpYjpJj8T3QdbpFAypxYY5iug2",
+        "actorUid": "usr_owner_01",
+        "actorName": "Admin",
+        "actorRole": "owner",
+        "summary": "Platform Admin signed into isolated customer workspace [biz_fYkpYjpJj8T3QdbpFA] for mainish@drona.com",
+        "createdAt": 1796474269572
       }
     },
     "activeSessions": {},
@@ -561,17 +482,549 @@
     "creditNotes": {},
     "customerKyc": {}
   },
+  "tenants": {
+    "biz_vS657z3iUCaHHhgZ7L": {
+      "profile": {
+        "id": "biz_vS657z3iUCaHHhgZ7L",
+        "businessName": "smartmotors",
+        "proprietorName": "Minaish Kukreja",
+        "address": "",
+        "mobile": "965768386",
+        "email": "smartmotors@drona.com",
+        "gstin": "",
+        "state": "Maharashtra",
+        "stateCode": "27",
+        "updatedAt": 1796474224883,
+        "updatedBy": "vS657z3iUCaHHhgZ7LiAwLyw3aw2"
+      },
+      "settings": {
+        "financialYear": "2026-27",
+        "currency": "INR",
+        "gstInvoicePrefix": "GST/2026-27/",
+        "nonGstInvoicePrefix": "NG/2026-27/",
+        "ownerNonGstPrefix": "OWN/2026-27/",
+        "purchasePrefix": "PUR/2026-27/",
+        "creditNotePrefix": "CN/2026-27/",
+        "defaultVehicleGstRate": 5,
+        "defaultSpareGstRate": 18,
+        "nextGstInvoiceNumber": 1,
+        "nextNonGstInvoiceNumber": 1,
+        "nextOwnerNonGstInvoiceNumber": 1,
+        "nextPurchaseNumber": 1,
+        "nextCreditNoteNumber": 1,
+        "seriesCounters": {
+          "2026-27": {
+            "GST": 1,
+            "NON_GST": 1,
+            "OWNER_NON_GST": 1
+          }
+        },
+        "allowNegativeStock": false,
+        "ownerAuthConfigured": false,
+        "schemaVersion": 2,
+        "updatedAt": 1796474224883
+      },
+      "branches": {
+        "br_main_showroom": {
+          "id": "br_main_showroom",
+          "businessId": "biz_vS657z3iUCaHHhgZ7L",
+          "branchName": "Main Showroom",
+          "address": "",
+          "contactNumber": "965768386",
+          "gstin": "",
+          "state": "Maharashtra",
+          "stateCode": "27",
+          "isPrimary": true,
+          "status": "active",
+          "createdAt": 1796474224883,
+          "updatedAt": 1796474224883
+        }
+      },
+      "users": {
+        "vS657z3iUCaHHhgZ7LiAwLyw3aw2": {
+          "uid": "vS657z3iUCaHHhgZ7LiAwLyw3aw2",
+          "businessId": "biz_vS657z3iUCaHHhgZ7L",
+          "branchId": "br_main_showroom",
+          "name": "Minaish Kukreja",
+          "email": "smartmotors@drona.com",
+          "mobile": "965768386",
+          "role": "owner",
+          "permissions": {
+            "dashboard": true,
+            "billing": true,
+            "stock": true,
+            "purchases": true,
+            "parties": true,
+            "money": true,
+            "reports": true,
+            "settings": true
+          },
+          "status": "active",
+          "maxConcurrentLogins": 2,
+          "subscription": {
+            "dealershipName": "smartmotors",
+            "planName": "Standard EV Dealership ERP",
+            "billingCycle": "Quarterly",
+            "trialStartDate": "2026-11-28",
+            "trialEndDate": "2026-12-12",
+            "paymentPeriodStart": "2026-11-28",
+            "paymentPeriodEnd": "2027-02-28",
+            "yearlyPrice": 8500,
+            "quarterlyPrice": 2625,
+            "monthlyPrice": 1208,
+            "planAmount": 2625,
+            "amountPaid": 2625,
+            "amountDue": 0,
+            "status": "Active",
+            "lastPaymentDate": "2026-11-28",
+            "paymentHistory": [
+              {
+                "id": "subpay_mx0n2vtk_4tyv36",
+                "date": "2026-11-28",
+                "amount": 2625,
+                "billingCycle": "Quarterly",
+                "method": "UPI QR",
+                "reference": "UTR409812345678",
+                "recordedBy": "Approved by admin@drona.in"
+              }
+            ]
+          },
+          "createdAt": 1795865085500,
+          "updatedAt": 1795884192920,
+          "issuedPassword": "smart1234",
+          "isPlatformAdmin": false
+        }
+      },
+      "vehicles": {},
+      "spareParts": {},
+      "stockLots": {},
+      "stockMovements": {},
+      "stockAdjustments": {},
+      "parties": {},
+      "customerKyc": {},
+      "partyLedgers": {},
+      "purchases": {},
+      "sales": {},
+      "creditNotes": {},
+      "dealerAssignments": {},
+      "payments": {},
+      "journalEntries": {},
+      "dailyClosings": {},
+      "notifications": {},
+      "auditLogs": {},
+      "activeSessions": {},
+      "subscriptionPaymentRequests": {},
+      "indexes": {
+        "chassisToVehicleId": {},
+        "motorToVehicleId": {},
+        "skuToSparePartId": {},
+        "invoiceNumbers": {},
+        "operationIds": {}
+      },
+      "isDemoData": false
+    },
+    "biz_g4XtV8RjxeR1KdhE6R": {
+      "profile": {
+        "id": "biz_g4XtV8RjxeR1KdhE6R",
+        "businessName": "smartmotors",
+        "proprietorName": "Minaish Kukreja",
+        "address": "",
+        "mobile": "965768386",
+        "email": "sm@drona.in",
+        "gstin": "",
+        "state": "Maharashtra",
+        "stateCode": "27",
+        "updatedAt": 1796474224884,
+        "updatedBy": "g4XtV8RjxeR1KdhE6Rj1Lzmyq9j1"
+      },
+      "settings": {
+        "financialYear": "2026-27",
+        "currency": "INR",
+        "gstInvoicePrefix": "GST/2026-27/",
+        "nonGstInvoicePrefix": "NG/2026-27/",
+        "ownerNonGstPrefix": "OWN/2026-27/",
+        "purchasePrefix": "PUR/2026-27/",
+        "creditNotePrefix": "CN/2026-27/",
+        "defaultVehicleGstRate": 5,
+        "defaultSpareGstRate": 18,
+        "nextGstInvoiceNumber": 1,
+        "nextNonGstInvoiceNumber": 1,
+        "nextOwnerNonGstInvoiceNumber": 1,
+        "nextPurchaseNumber": 1,
+        "nextCreditNoteNumber": 1,
+        "seriesCounters": {
+          "2026-27": {
+            "GST": 1,
+            "NON_GST": 1,
+            "OWNER_NON_GST": 1
+          }
+        },
+        "allowNegativeStock": false,
+        "ownerAuthConfigured": false,
+        "schemaVersion": 2,
+        "updatedAt": 1796474224884
+      },
+      "branches": {
+        "br_main_showroom": {
+          "id": "br_main_showroom",
+          "businessId": "biz_g4XtV8RjxeR1KdhE6R",
+          "branchName": "Main Showroom",
+          "address": "",
+          "contactNumber": "965768386",
+          "gstin": "",
+          "state": "Maharashtra",
+          "stateCode": "27",
+          "isPrimary": true,
+          "status": "active",
+          "createdAt": 1796474224884,
+          "updatedAt": 1796474224884
+        }
+      },
+      "users": {
+        "g4XtV8RjxeR1KdhE6Rj1Lzmyq9j1": {
+          "uid": "g4XtV8RjxeR1KdhE6Rj1Lzmyq9j1",
+          "businessId": "biz_g4XtV8RjxeR1KdhE6R",
+          "branchId": "br_main_showroom",
+          "name": "Minaish Kukreja",
+          "email": "sm@drona.in",
+          "mobile": "965768386",
+          "role": "owner",
+          "permissions": {
+            "dashboard": true,
+            "billing": true,
+            "stock": true,
+            "purchases": true,
+            "parties": true,
+            "money": true,
+            "reports": true,
+            "settings": true
+          },
+          "status": "active",
+          "maxConcurrentLogins": 4,
+          "subscription": {
+            "amountDue": 8500,
+            "amountPaid": 0,
+            "billingCycle": "Yearly",
+            "dealershipName": "smartmotors",
+            "monthlyPrice": 1208,
+            "paymentPeriodEnd": "2027-12-15",
+            "paymentPeriodStart": "2026-12-15",
+            "planAmount": 8500,
+            "planName": "Standard EV Dealership ERP",
+            "quarterlyPrice": 2625,
+            "status": "Trial",
+            "trialEndDate": "2026-12-14",
+            "trialStartDate": "2026-11-30",
+            "yearlyPrice": 8500
+          },
+          "isPlatformAdmin": false,
+          "createdAt": 1796038758354,
+          "updatedAt": 1796303780393
+        }
+      },
+      "vehicles": {},
+      "spareParts": {},
+      "stockLots": {},
+      "stockMovements": {},
+      "stockAdjustments": {},
+      "parties": {},
+      "customerKyc": {},
+      "partyLedgers": {},
+      "purchases": {},
+      "sales": {},
+      "creditNotes": {},
+      "dealerAssignments": {},
+      "payments": {},
+      "journalEntries": {},
+      "dailyClosings": {},
+      "notifications": {},
+      "auditLogs": {},
+      "activeSessions": {},
+      "subscriptionPaymentRequests": {},
+      "indexes": {
+        "chassisToVehicleId": {},
+        "motorToVehicleId": {},
+        "skuToSparePartId": {},
+        "invoiceNumbers": {},
+        "operationIds": {}
+      },
+      "isDemoData": false
+    },
+    "biz_fYkpYjpJj8T3QdbpFA": {
+      "profile": {
+        "id": "biz_fYkpYjpJj8T3QdbpFA",
+        "businessName": "SMART MOTORS",
+        "proprietorName": "Mainish Kukreja",
+        "address": "",
+        "mobile": "",
+        "email": "mainish@drona.com",
+        "gstin": "",
+        "state": "Maharashtra",
+        "stateCode": "27",
+        "updatedAt": 1796474269570,
+        "updatedBy": "fYkpYjpJj8T3QdbpFAypxYY5iug2"
+      },
+      "settings": {
+        "financialYear": "2026-27",
+        "currency": "INR",
+        "gstInvoicePrefix": "GST/2026-27/",
+        "nonGstInvoicePrefix": "NG/2026-27/",
+        "ownerNonGstPrefix": "OWN/2026-27/",
+        "purchasePrefix": "PUR/2026-27/",
+        "creditNotePrefix": "CN/2026-27/",
+        "defaultVehicleGstRate": 5,
+        "defaultSpareGstRate": 18,
+        "nextGstInvoiceNumber": 1,
+        "nextNonGstInvoiceNumber": 1,
+        "nextOwnerNonGstInvoiceNumber": 1,
+        "nextPurchaseNumber": 1,
+        "nextCreditNoteNumber": 1,
+        "seriesCounters": {
+          "2026-27": {
+            "GST": 1,
+            "NON_GST": 1,
+            "OWNER_NON_GST": 1
+          }
+        },
+        "allowNegativeStock": false,
+        "ownerAuthConfigured": false,
+        "schemaVersion": 2,
+        "updatedAt": 1796474269570
+      },
+      "branches": {
+        "br_main_showroom": {
+          "id": "br_main_showroom",
+          "businessId": "biz_fYkpYjpJj8T3QdbpFA",
+          "branchName": "Main Showroom",
+          "address": "",
+          "contactNumber": "",
+          "gstin": "",
+          "state": "Maharashtra",
+          "stateCode": "27",
+          "isPrimary": true,
+          "status": "active",
+          "createdAt": 1796474269570,
+          "updatedAt": 1796474269570
+        }
+      },
+      "users": {
+        "fYkpYjpJj8T3QdbpFAypxYY5iug2": {
+          "uid": "fYkpYjpJj8T3QdbpFAypxYY5iug2",
+          "businessId": "biz_fYkpYjpJj8T3QdbpFA",
+          "branchId": "br_main_showroom",
+          "name": "Mainish Kukreja",
+          "email": "mainish@drona.com",
+          "role": "owner",
+          "permissions": {
+            "dashboard": true,
+            "billing": true,
+            "stock": true,
+            "purchases": true,
+            "parties": true,
+            "money": true,
+            "reports": true,
+            "settings": true
+          },
+          "status": "active",
+          "maxConcurrentLogins": 5,
+          "subscription": {
+            "amountDue": 6500,
+            "amountPaid": 0,
+            "billingCycle": "Yearly",
+            "dealershipName": "SMART MOTORS",
+            "monthlyPrice": 1042,
+            "paymentPeriodEnd": "2027-12-20",
+            "paymentPeriodStart": "2026-12-20",
+            "planAmount": 6500,
+            "planName": "Standard EV Dealership ERP",
+            "quarterlyPrice": 2125,
+            "status": "Trial",
+            "trialEndDate": "2026-12-19",
+            "trialStartDate": "2026-12-05",
+            "yearlyPrice": 6500
+          },
+          "isPlatformAdmin": false,
+          "createdAt": 1796444781270,
+          "updatedAt": 1796474269569
+        }
+      },
+      "vehicles": {},
+      "spareParts": {},
+      "stockLots": {},
+      "stockMovements": {},
+      "stockAdjustments": {},
+      "parties": {},
+      "customerKyc": {},
+      "partyLedgers": {},
+      "purchases": {},
+      "sales": {},
+      "creditNotes": {},
+      "dealerAssignments": {},
+      "payments": {},
+      "journalEntries": {},
+      "dailyClosings": {},
+      "notifications": {},
+      "auditLogs": {},
+      "activeSessions": {},
+      "subscriptionPaymentRequests": {},
+      "indexes": {
+        "chassisToVehicleId": {},
+        "motorToVehicleId": {},
+        "skuToSparePartId": {},
+        "invoiceNumbers": {},
+        "operationIds": {}
+      },
+      "isDemoData": false
+    }
+  },
+  "platformAccounts": {
+    "vS657z3iUCaHHhgZ7LiAwLyw3aw2": {
+      "uid": "vS657z3iUCaHHhgZ7LiAwLyw3aw2",
+      "businessId": "biz_vS657z3iUCaHHhgZ7L",
+      "branchId": "br_main_showroom",
+      "name": "Minaish Kukreja",
+      "email": "smartmotors@drona.com",
+      "mobile": "965768386",
+      "role": "owner",
+      "permissions": {
+        "dashboard": true,
+        "billing": true,
+        "stock": true,
+        "purchases": true,
+        "parties": true,
+        "money": true,
+        "reports": true,
+        "settings": true
+      },
+      "status": "active",
+      "maxConcurrentLogins": 2,
+      "subscription": {
+        "dealershipName": "smartmotors",
+        "planName": "Standard EV Dealership ERP",
+        "billingCycle": "Quarterly",
+        "trialStartDate": "2026-11-28",
+        "trialEndDate": "2026-12-12",
+        "paymentPeriodStart": "2026-11-28",
+        "paymentPeriodEnd": "2027-02-28",
+        "yearlyPrice": 8500,
+        "quarterlyPrice": 2625,
+        "monthlyPrice": 1208,
+        "planAmount": 2625,
+        "amountPaid": 2625,
+        "amountDue": 0,
+        "status": "Active",
+        "lastPaymentDate": "2026-11-28",
+        "paymentHistory": [
+          {
+            "id": "subpay_mx0n2vtk_4tyv36",
+            "date": "2026-11-28",
+            "amount": 2625,
+            "billingCycle": "Quarterly",
+            "method": "UPI QR",
+            "reference": "UTR409812345678",
+            "recordedBy": "Approved by admin@drona.in"
+          }
+        ]
+      },
+      "createdAt": 1795865085500,
+      "updatedAt": 1795884192920,
+      "issuedPassword": "smart1234",
+      "isPlatformAdmin": false
+    },
+    "g4XtV8RjxeR1KdhE6Rj1Lzmyq9j1": {
+      "uid": "g4XtV8RjxeR1KdhE6Rj1Lzmyq9j1",
+      "businessId": "biz_g4XtV8RjxeR1KdhE6R",
+      "branchId": "br_main_showroom",
+      "name": "Minaish Kukreja",
+      "email": "sm@drona.in",
+      "mobile": "965768386",
+      "role": "owner",
+      "permissions": {
+        "dashboard": true,
+        "billing": true,
+        "stock": true,
+        "purchases": true,
+        "parties": true,
+        "money": true,
+        "reports": true,
+        "settings": true
+      },
+      "status": "active",
+      "maxConcurrentLogins": 4,
+      "subscription": {
+        "amountDue": 8500,
+        "amountPaid": 0,
+        "billingCycle": "Yearly",
+        "dealershipName": "smartmotors",
+        "monthlyPrice": 1208,
+        "paymentPeriodEnd": "2027-12-15",
+        "paymentPeriodStart": "2026-12-15",
+        "planAmount": 8500,
+        "planName": "Standard EV Dealership ERP",
+        "quarterlyPrice": 2625,
+        "status": "Trial",
+        "trialEndDate": "2026-12-14",
+        "trialStartDate": "2026-11-30",
+        "yearlyPrice": 8500
+      },
+      "isPlatformAdmin": false,
+      "createdAt": 1796038758354,
+      "updatedAt": 1796303780393
+    },
+    "fYkpYjpJj8T3QdbpFAypxYY5iug2": {
+      "uid": "fYkpYjpJj8T3QdbpFAypxYY5iug2",
+      "businessId": "biz_fYkpYjpJj8T3QdbpFA",
+      "branchId": "br_main_showroom",
+      "name": "Mainish Kukreja",
+      "email": "mainish@drona.com",
+      "role": "owner",
+      "permissions": {
+        "dashboard": true,
+        "billing": true,
+        "stock": true,
+        "purchases": true,
+        "parties": true,
+        "money": true,
+        "reports": true,
+        "settings": true
+      },
+      "status": "active",
+      "maxConcurrentLogins": 5,
+      "subscription": {
+        "amountDue": 6500,
+        "amountPaid": 0,
+        "billingCycle": "Yearly",
+        "dealershipName": "SMART MOTORS",
+        "monthlyPrice": 1042,
+        "paymentPeriodEnd": "2027-12-20",
+        "paymentPeriodStart": "2026-12-20",
+        "planAmount": 6500,
+        "planName": "Standard EV Dealership ERP",
+        "quarterlyPrice": 2125,
+        "status": "Trial",
+        "trialEndDate": "2026-12-19",
+        "trialStartDate": "2026-12-05",
+        "yearlyPrice": 6500
+      },
+      "isPlatformAdmin": false,
+      "createdAt": 1796444781270,
+      "updatedAt": 1796474269569
+    }
+  },
   "credentials": {
     "admin@drona.in": {
       "uid": "usr_owner_01",
-      "salt": "54e3966d7b74990cd71627ff79750a2c",
-      "hash": "9ba05d081e9cbc5c25288d0067218cff0dc78b94d1c8cf185c997c46053ec09f50a02637fd29aea4670d39bc2f7ad39f3a28bf8aae8daade873c12eff4486a1a"
+      "businessId": "biz_voltedge_main",
+      "salt": "44f38a44c95c97c5a7d9f17dd90ec6f4",
+      "hash": "049819a363b9116fb81fe63db9330118ff13a543d2d70c5fd4ae8192cf770ea466ee0e6eb993370961624b117eae15a11b8f7e073b04c826a4c4a9b241cd5e20"
     },
     "smartmotors@drona.com": {
       "uid": "vS657z3iUCaHHhgZ7LiAwLyw3aw2",
+      "businessId": "biz_vS657z3iUCaHHhgZ7L",
       "salt": "2aa2d7a78084466e45f699c4a651f1d2",
       "hash": "4782224542c2cefc20fb2e4b4402f61834acd66ffce6c455396532a8562c53f2c1acffe753585776c471414c36a75ed411bc7367e549be1dd3c90767596e9fa4"
     }
   },
-  "ownerSecurityCredential": null
+  "ownerSecurityCredential": null,
+  "ownerSecurityByBusiness": {}
 }

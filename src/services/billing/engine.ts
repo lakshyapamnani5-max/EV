@@ -1393,6 +1393,176 @@ export function computeDealerCommissionSummary(
   };
 }
 
+export function deleteSaleInvoiceWithAuthorization(
+  state: BusinessDatabaseState,
+  actor: Pick<UserAccount, 'uid' | 'name' | 'role'>,
+  input: {
+    invoiceId: string;
+    operationId: string;
+    ownerAuthorized: boolean;
+    authorizedByEmail: string;
+  }
+): { deletedInvoiceId: string } {
+  if (!input.ownerAuthorized) {
+    throw new Error('Owner password authorization is required to delete a bill.');
+  }
+
+  const { result } = runAtomicOperation<{ deletedInvoiceId: string }>(
+    state,
+    input.operationId,
+    (ws) => {
+      const inv = ws.sales[input.invoiceId];
+      if (!inv) throw new Error('Invoice not found.');
+
+      const now = Date.now();
+      if (inv.status === 'Finalized') {
+        for (const line of inv.items) {
+          if (line.itemType === 'vehicle') {
+            const v = ws.vehicles[line.itemId];
+            if (v) {
+              v.status = inv.transactionType === 'DEALER_APPROVAL' ? 'With Dealer' : 'Available';
+              v.soldInvoiceId = undefined;
+              v.soldDate = undefined;
+              v.updatedAt = now;
+              v.updatedBy = actor.uid;
+            }
+            if (inv.transactionType === 'DEALER_APPROVAL') {
+              const assignment = line.dealerAssignmentId
+                ? ws.dealerAssignments[line.dealerAssignmentId]
+                : Object.values(ws.dealerAssignments).find(
+                    (a) => a.dealerId === inv.customerId && a.itemId === line.itemId
+                  );
+              if (assignment) {
+                assignment.soldQuantity = Math.max(0, assignment.soldQuantity - 1);
+                assignment.remainingQuantity = round2(assignment.remainingQuantity + 1);
+                assignment.status = 'With Dealer';
+                assignment.updatedAt = now;
+              }
+            }
+          } else {
+            const p = ws.spareParts[line.itemId];
+            if (p) {
+              if (inv.transactionType === 'DEALER_APPROVAL') {
+                p.withDealerQty = round2((p.withDealerQty || 0) + line.quantity);
+              } else {
+                p.availableQty = round2(p.availableQty + line.quantity);
+              }
+              p.updatedAt = now;
+              p.updatedBy = actor.uid;
+            }
+            if (line.lotId && ws.stockLots[line.lotId]) {
+              const lot = ws.stockLots[line.lotId];
+              if (inv.transactionType === 'DEALER_APPROVAL') {
+                lot.withDealerQty = round2(lot.withDealerQty + line.quantity);
+              } else {
+                lot.availableQty = round2(lot.availableQty + line.quantity);
+              }
+              lot.status = 'active';
+              lot.updatedAt = now;
+            }
+          }
+        }
+      }
+
+      const safeKey = toRtdbSafeIndexKey(inv.invoiceNumber);
+      if (ws.indexes.invoiceNumbers) {
+        delete ws.indexes.invoiceNumbers[safeKey];
+        delete ws.indexes.invoiceNumbers[normalizeIdentifier(inv.invoiceNumber)];
+      }
+
+      for (const [lid, entry] of Object.entries(ws.partyLedgers || {})) {
+        if (entry.referenceId === inv.id) delete ws.partyLedgers[lid];
+      }
+      for (const [pid, pmt] of Object.entries(ws.payments || {})) {
+        if (pmt.linkedInvoiceId === inv.id) delete ws.payments[pid];
+      }
+      for (const [jid, je] of Object.entries(ws.journalEntries || {})) {
+        if (je.sourceId === inv.id) delete ws.journalEntries[jid];
+      }
+      for (const [mid, mv] of Object.entries(ws.stockMovements || {})) {
+        if (mv.referenceId === inv.id) delete ws.stockMovements[mid];
+      }
+
+      const party = ws.parties[inv.customerId];
+      if (party) {
+        const remainingLedger = Object.values(ws.partyLedgers || {}).filter(
+          (l) => l.partyId === party.id
+        );
+        party.currentBalance = round2(
+          remainingLedger.reduce((sum, l) => sum + l.amountDelta, 0)
+        );
+        party.updatedAt = now;
+      }
+
+      delete ws.sales[inv.id];
+
+      appendAuditLog(ws, actor, {
+        action: 'INVOICE_DELETED_AUTHORIZED',
+        entityType: 'sale',
+        entityId: inv.id,
+        summary: `Deleted bill ${inv.invoiceNumber} (${inv.status}, ₹${inv.grandTotal}) authorized by ${input.authorizedByEmail}`,
+        branchId: inv.branchId,
+      });
+
+      return { result: { deletedInvoiceId: inv.id }, resultId: inv.id };
+    }
+  );
+  return result;
+}
+
+export function deletePartyWithAuthorization(
+  state: BusinessDatabaseState,
+  actor: Pick<UserAccount, 'uid' | 'name' | 'role'>,
+  input: {
+    partyId: string;
+    operationId: string;
+    ownerAuthorized: boolean;
+    authorizedByEmail: string;
+  }
+): { deletedPartyId: string } {
+  if (!input.ownerAuthorized) {
+    throw new Error('Owner password authorization is required to delete a party.');
+  }
+
+  const { result } = runAtomicOperation<{ deletedPartyId: string }>(
+    state,
+    input.operationId,
+    (ws) => {
+      const party = ws.parties[input.partyId];
+      if (!party) throw new Error('Party not found.');
+
+      const deletedPaymentIds = new Set<string>();
+      for (const [pid, pmt] of Object.entries(ws.payments || {})) {
+        if (pmt.partyId === party.id) {
+          deletedPaymentIds.add(pid);
+          delete ws.payments[pid];
+        }
+      }
+      for (const [lid, entry] of Object.entries(ws.partyLedgers || {})) {
+        if (entry.partyId === party.id) delete ws.partyLedgers[lid];
+      }
+      for (const [jid, je] of Object.entries(ws.journalEntries || {})) {
+        if (je.sourceId === party.id || deletedPaymentIds.has(je.sourceId)) {
+          delete ws.journalEntries[jid];
+        }
+      }
+      if (ws.customerKyc) delete ws.customerKyc[party.id];
+      delete ws.parties[party.id];
+
+      appendAuditLog(ws, actor, {
+        action: 'PARTY_DELETED_AUTHORIZED',
+        entityType: 'party',
+        entityId: party.id,
+        summary: `Deleted party ${party.name} (${party.category}) and associated ledger/payment amounts authorized by ${input.authorizedByEmail}`,
+        branchId: party.branchId || 'br_main_showroom',
+      });
+
+      return { result: { deletedPartyId: party.id }, resultId: party.id };
+    }
+  );
+  return result;
+}
+
 export function reverseSaleInvoice(
   state: BusinessDatabaseState,
   actor: Pick<UserAccount, 'uid' | 'name' | 'role'>,
