@@ -148,7 +148,7 @@ export function ReportsPage() {
     const trialBalance = computeTrialBalance(state.journalEntries);
     const stockVal = getStockValuation(state);
 
-    const finalizedSales = Object.values(state.sales)
+    const finalizedSales = Object.values(state.sales || {})
       .filter((s) => s.status === 'Finalized')
       .filter((s) => inRange(s.invoiceDate))
       .sort((a, b) => b.createdAt - a.createdAt);
@@ -163,7 +163,7 @@ export function ReportsPage() {
       return true;
     });
 
-    const filteredPayments = Object.values(state.payments)
+    const filteredPayments = Object.values(state.payments || {})
       .filter((p) => inRange(p.date))
       .sort((a, b) => b.createdAt - a.createdAt);
 
@@ -183,13 +183,13 @@ export function ReportsPage() {
       });
     const totalExpensesPeriod = round2(expenseRows.reduce((s, e) => s + e.amount, 0));
 
-    const finalizedPurchases = Object.values(state.purchases)
+    const finalizedPurchases = Object.values(state.purchases || {})
       .filter((p) => p.status === 'Finalized')
       .filter((p) => inRange(p.purchaseDate));
 
     // Model-wise EV profit report
     const soldVehicles = finalizedSales.flatMap((inv) =>
-      inv.items
+      (inv.items || [])
         .filter((i) => i.itemType === 'vehicle')
         .map((i) => ({
           invoiceNumber: inv.invoiceNumber,
@@ -212,22 +212,22 @@ export function ReportsPage() {
     const netGstPayable = round2(outputGstTotal - inputGstTotal);
 
     // Day summary for Daily Closing
-    const daySalesAll = Object.values(state.sales).filter(
+    const daySalesAll = Object.values(state.sales || {}).filter(
       (s) => s.status === 'Finalized' && s.invoiceDate === closingDate
     );
-    const dayPurchasesAll = Object.values(state.purchases).filter(
+    const dayPurchasesAll = Object.values(state.purchases || {}).filter(
       (p) => p.status === 'Finalized' && p.purchaseDate === closingDate
     );
     const daySales = round2(daySalesAll.reduce((sum, s) => sum + s.grandTotal, 0));
     const dayPurchases = round2(dayPurchasesAll.reduce((sum, p) => sum + p.grandTotal, 0));
-    const dayPayments = Object.values(state.payments).filter((p) => p.date === closingDate);
+    const dayPayments = Object.values(state.payments || {}).filter((p) => p.date === closingDate);
     const dayExpenses = round2(
       dayPayments
         .filter((p) => p.category === 'Expense' || p.category === 'Other Payment')
         .reduce((s, p) => s + p.amount, 0)
     );
 
-    const closingsHistory = Object.values(state.dailyClosings).sort(
+    const closingsHistory = Object.values(state.dailyClosings || {}).sort(
       (a, b) => b.createdAt - a.createdAt
     );
 
@@ -638,7 +638,7 @@ export function ReportsPage() {
                 onChange={(e) => setSalesCustomerFilter(e.target.value)}
               >
                 <option value="ALL">All Customers</option>
-                {Object.values(state.parties)
+                {Object.values(state.parties || {})
                   .sort((a, b) => a.name.localeCompare(b.name))
                   .map((p) => (
                     <option key={p.id} value={p.id}>
@@ -789,7 +789,7 @@ export function ReportsPage() {
               <Label>Party</Label>
               <Select value={finPartyFilter} onChange={(e) => setFinPartyFilter(e.target.value)}>
                 <option value="ALL">All Parties</option>
-                {Object.values(state.parties)
+                {Object.values(state.parties || {})
                   .sort((a, b) => a.name.localeCompare(b.name))
                   .map((p) => (
                     <option key={p.id} value={p.id}>
