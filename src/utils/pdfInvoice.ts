@@ -42,8 +42,9 @@ export function buildInvoiceDisplayBreakdown(invoice: SaleInvoiceRecord): {
   }>;
 } {
   const isTaxable = invoice.invoiceType === 'GST';
+  const items = invoice.items || [];
   const itemsTaxable = round2(
-    invoice.items.reduce((s, it) => s + (it.taxableAmount ?? it.lineTotal), 0)
+    items.reduce((s, it) => s + (it.taxableAmount ?? it.lineTotal), 0)
   );
   const sparesTaxableBudget = round2(Math.max(0, invoice.taxableTotal - itemsTaxable));
 
@@ -73,19 +74,19 @@ export function buildInvoiceDisplayBreakdown(invoice: SaleInvoiceRecord): {
     let remainingCgst = round2(
       Math.max(
         0,
-        invoice.cgstTotal - invoice.items.reduce((s, it) => s + (it.cgstAmount || 0), 0)
+        invoice.cgstTotal - items.reduce((s, it) => s + (it.cgstAmount || 0), 0)
       )
     );
     let remainingSgst = round2(
       Math.max(
         0,
-        invoice.sgstTotal - invoice.items.reduce((s, it) => s + (it.sgstAmount || 0), 0)
+        invoice.sgstTotal - items.reduce((s, it) => s + (it.sgstAmount || 0), 0)
       )
     );
     let remainingIgst = round2(
       Math.max(
         0,
-        invoice.igstTotal - invoice.items.reduce((s, it) => s + (it.igstAmount || 0), 0)
+        invoice.igstTotal - items.reduce((s, it) => s + (it.igstAmount || 0), 0)
       )
     );
 
@@ -177,7 +178,7 @@ export function buildInvoiceDisplayBreakdown(invoice: SaleInvoiceRecord): {
     }
   };
 
-  for (const item of invoice.items) {
+  for (const item of items) {
     accumulate(
       item.hsnCode || (item.itemType === 'vehicle' ? '87112099' : '8714'),
       isTaxable ? item.gstRate || 0 : 0,
@@ -307,7 +308,11 @@ export function buildInvoicePdfDocument(invoice: SaleInvoiceRecord, profile: Bus
     addrY += 7.5;
   }
   if (docMeta.showOfficialTaxSummary && profile.gstin) {
-    doc.text(`GSTIN/UIN: ${profile.gstin}`, leftX + 4, headerTopY + 42);
+    doc.text(
+      `GSTIN/UIN: ${profile.gstin}${profile.mobile ? ` · Phone: ${profile.mobile}` : ''}`,
+      leftX + 4,
+      headerTopY + 42
+    );
   } else {
     doc.text(`Phone: ${profile.mobile || ''}`, leftX + 4, headerTopY + 42);
   }
@@ -531,7 +536,7 @@ export function buildInvoicePdfDocument(invoice: SaleInvoiceRecord, profile: Bus
 
   let slNo = 0;
 
-  invoice.items.forEach((item) => {
+  (invoice.items || []).forEach((item) => {
     slNo += 1;
     totalQty += item.quantity;
     const baseAmt = item.taxableAmount ?? item.lineTotal;

@@ -1015,8 +1015,8 @@
     "admin@drona.in": {
       "uid": "usr_owner_01",
       "businessId": "biz_voltedge_main",
-      "salt": "e24c13e9dc1236cef142f0b3ed485e25",
-      "hash": "0c328e60f80b08bf19c4b3dfa7b232d2f0c15067b13cd0ad08c9e1a16b1ed3ea77e2ec3a185f0aa3ea53372b8d9ff4c01600823440724e2961b3d2d4d745c56c"
+      "salt": "1d28a937575103d692da8aed7d64986f",
+      "hash": "06bd37f49843a3ec4104181e73c7a9a5c34bb8d00217c298a298e92a77359dffb018db5a87f7320f3a8240ba92ec67daf229e5d4abfb1d1587eab06cb5beef98"
     },
     "smartmotors@drona.com": {
       "uid": "vS657z3iUCaHHhgZ7LiAwLyw3aw2",

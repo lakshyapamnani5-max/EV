@@ -363,7 +363,7 @@ export function StockPage() {
         ...vehForm,
         purchaseCost: Number(vehForm.purchaseCost),
         additionalLandedCost: Number(vehForm.additionalLandedCost || 0),
-        sellingPrice: Number(vehForm.sellingPrice),
+        sellingPrice: Number(vehForm.sellingPrice || 0),
         gstRate: Number(vehForm.gstRate),
         warrantyMonths: Number(vehForm.warrantyMonths),
         paymentMode: vehForm.paymentMode,
@@ -1407,12 +1407,11 @@ export function StockPage() {
                   />
                 </div>
                 <div>
-                  <Label htmlFor="v-sell">Selling Price (₹)</Label>
+                  <Label htmlFor="v-sell">Selling Price (₹, Optional)</Label>
                   <Input
                     id="v-sell"
                     type="number"
-                    required
-                    min="1"
+                    min="0"
                     step="0.01"
                     value={vehForm.sellingPrice}
                     onChange={(e) => setVehForm({ ...vehForm, sellingPrice: e.target.value })}
@@ -1640,12 +1639,11 @@ export function StockPage() {
                 </div>
 
                 <div>
-                  <Label htmlFor="it-sell">Selling Price (₹)</Label>
+                  <Label htmlFor="it-sell">Selling Price (₹, Optional)</Label>
                   <Input
                     id="it-sell"
                     type="number"
-                    required={addCategory === 'Spare Parts' || addCategory === 'Others'}
-                    min="1"
+                    min="0"
                     step="0.01"
                     value={itemForm.sellingPrice}
                     onChange={(e) => setItemForm({ ...itemForm, sellingPrice: e.target.value })}

@@ -308,7 +308,7 @@ export function BillingPage() {
               inv.invoiceNumber,
               inv.customerName,
               inv.customerMobile,
-              ...inv.items.map((i) => i.skuOrChassis),
+              ...(inv.items || []).map((i) => i.skuOrChassis),
             ]
               .join(' ')
               .toLowerCase()
@@ -493,7 +493,14 @@ export function BillingPage() {
         }`,
         availableStock: stockLimit,
         quantity: 1,
-        unitPrice: agreedPrice && agreedPrice > 0 ? agreedPrice : p.sellingPrice,
+        unitPrice:
+          agreedPrice && agreedPrice > 0
+            ? agreedPrice
+            : p.sellingPrice > 0
+            ? p.sellingPrice
+            : chosenLot
+            ? chosenLot.purchasePrice
+            : p.purchasePrice,
         gstInclusive: false,
         discount: 0,
         gstRate: effectiveGstRate || 18,
@@ -594,7 +601,7 @@ export function BillingPage() {
     setDealerCommission(String(inv.dealerCommission || 0));
     setNotes(inv.notes || '');
     setCart(
-      inv.items.map((line) => {
+      (inv.items || []).map((line) => {
         if (line.itemType === 'vehicle') {
           const v = state?.vehicles[line.itemId];
           return {
@@ -706,7 +713,7 @@ export function BillingPage() {
         sparesGstInclusive: inv.sparesGstInclusive,
         sparesParticulars: inv.sparesParticulars,
         notes: inv.notes,
-        items: inv.items.map((it) => ({
+        items: (inv.items || []).map((it) => ({
           itemType: it.itemType,
           itemId: it.itemId,
           lotId: it.lotId,
@@ -984,7 +991,7 @@ export function BillingPage() {
                       </td>
                       <td className="py-3.5 px-4 text-xs text-[#525252]">
                         <p className="truncate max-w-xs">
-                          {inv.items.map((i) => `${i.name} (${i.quantity})`).join(', ') ||
+                          {(inv.items || []).map((i) => `${i.name} (${i.quantity})`).join(', ') ||
                             'EV Spares / Accessories'}
                         </p>
                         <p className="text-[11px] text-[#737373]">
@@ -2182,7 +2189,7 @@ export function BillingPage() {
 
           const { spareLines, hsnRows, rateTaxRows } = buildInvoiceDisplayBreakdown(previewInvoice);
           const totalQty =
-            previewInvoice.items.reduce((acc, it) => acc + it.quantity, 0) +
+            (previewInvoice.items || []).reduce((acc, it) => acc + it.quantity, 0) +
             spareLines.reduce((acc, sp) => acc + sp.quantity, 0);
           const totalTax = round2(
             previewInvoice.cgstTotal + previewInvoice.sgstTotal + previewInvoice.igstTotal
@@ -2262,12 +2269,13 @@ export function BillingPage() {
                         <div className="text-[10px] text-neutral-800 whitespace-pre-line mt-0.5">
                           {state.profile.address}
                         </div>
-                        {docMeta.showOfficialTaxSummary && state.profile.gstin ? (
+                        {docMeta.showOfficialTaxSummary && state.profile.gstin && (
                           <div className="text-[10px] mt-1 font-mono">
                             GSTIN/UIN: <span className="font-bold">{state.profile.gstin}</span>
                           </div>
-                        ) : (
-                          <div className="text-[10px] mt-1">Phone: {state.profile.mobile}</div>
+                        )}
+                        {state.profile.mobile && (
+                          <div className="text-[10px] mt-0.5">Phone: {state.profile.mobile}</div>
                         )}
                         <div className="text-[10px]">
                           State Name : {state.profile.state || 'Maharashtra'}, Code :{' '}
@@ -2428,7 +2436,7 @@ export function BillingPage() {
                       </tr>
                     </thead>
                     <tbody>
-                      {previewInvoice.items.map((item, idx) => {
+                      {(previewInvoice.items || []).map((item, idx) => {
                         const baseAmt = item.taxableAmount ?? item.lineTotal;
                         const displayRate =
                           item.quantity > 0 ? round2(baseAmt / item.quantity) : baseAmt;
@@ -2487,7 +2495,7 @@ export function BillingPage() {
                       {spareLines.map((sp, sIdx) => (
                         <tr key={`sp-${sIdx}`} className="align-top">
                           <td className="py-1 px-1 border-r border-black text-center font-bold">
-                            {previewInvoice.items.length + sIdx + 1}
+                            {(previewInvoice.items || []).length + sIdx + 1}
                           </td>
                           <td className="py-1 px-2 border-r border-black font-bold text-[11px]">
                             {sp.label}
