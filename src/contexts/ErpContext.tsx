@@ -31,7 +31,7 @@ const ErpContext = createContext<ErpContextValue | null>(null);
 export function ErpProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<UserAccount | null>(null);
   const [state, setState] = useState<BusinessDatabaseState | null>(null);
-  const [loading, setLoading] = useState<boolean>(false);
+  const [loading, setLoading] = useState<boolean>(true);
   const [impersonatingFromAdmin, setImpersonatingFromAdmin] = useState<boolean>(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
@@ -107,6 +107,26 @@ export function ErpProvider({ children }: { children: React.ReactNode }) {
       setLoading(false);
     }
   }, [notify]);
+
+  useEffect(() => {
+    let active = true;
+    erpClient
+      .restoreFirebaseSession()
+      .then((res) => {
+        if (!active) return;
+        if (res) {
+          setUser(res.user);
+          setState(res.state);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // Keep signed-in user record synced when their own business users map updates
   useEffect(() => {

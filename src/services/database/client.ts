@@ -3,6 +3,7 @@ import {
   EmailAuthProvider,
   createUserWithEmailAndPassword,
   getAuth,
+  onAuthStateChanged,
   reauthenticateWithCredential,
   sendPasswordResetEmail,
   signInWithEmailAndPassword,
@@ -791,6 +792,30 @@ export const erpClient = {
       method: 'POST',
       body: { email: cleanEmail },
     });
+  },
+
+  async restoreFirebaseSession(): Promise<{ user: UserAccount; state: BusinessDatabaseState } | null> {
+    if (!isFirebaseConfigured) return null;
+    const services = getFirebaseServices();
+    if (!services) return null;
+
+    const fbUser = await new Promise<import('firebase/auth').User | null>((resolve) => {
+      const unsub = onAuthStateChanged(services.auth, (u) => {
+        unsub();
+        resolve(u);
+      });
+    });
+
+    if (!fbUser || !fbUser.email) return null;
+
+    const match = await findRtdbUserRecord(fbUser.uid, fbUser.email);
+    if (!match) return null;
+
+    currentMode = 'firebase';
+    activeBusinessId = match.businessId;
+    const safeUser = sanitizeUserAccount(match.user);
+    const state = await this.getState();
+    return { user: safeUser, state };
   },
 
   async logout(): Promise<void> {
