@@ -9,7 +9,7 @@ import type {
   UserAccount,
   VehicleRecord,
 } from '../../types';
-import { generateId, normalizeIdentifier, round2, todayISO } from '../../utils/format';
+import { generateId, normalizeIdentifier, round2, todayISO, toRtdbSafeIndexKey } from '../../utils/format';
 import { calculateGstLine } from '../../utils/gst';
 import { buildJournalLine, createBalancedJournalEntry } from '../accounting/engine';
 
@@ -292,10 +292,10 @@ export function addVehicleRecord(
 
   state.vehicles[id] = vehicle;
   if (normChassis) {
-    state.indexes.chassisToVehicleId[normChassis] = id;
+    state.indexes.chassisToVehicleId[toRtdbSafeIndexKey(normChassis)] = id;
   }
   if (normMotor) {
-    state.indexes.motorToVehicleId[normMotor] = id;
+    state.indexes.motorToVehicleId[toRtdbSafeIndexKey(normMotor)] = id;
   }
 
   const moveId = generateId('smv');
@@ -483,7 +483,8 @@ export function addSparePartRecord(
 ): SparePartRecord {
   ensureInventoryCollections(state);
   const normSku = normalizeIdentifier(input.sku);
-  if (state.indexes.skuToSparePartId[normSku]) {
+  const safeSkuKey = toRtdbSafeIndexKey(normSku);
+  if (state.indexes.skuToSparePartId[safeSkuKey] || state.indexes.skuToSparePartId[normSku]) {
     throw new Error(`Duplicate SKU rejected: ${normSku} already exists.`);
   }
   if (input.availableQty < 0) {
@@ -542,7 +543,7 @@ export function addSparePartRecord(
   };
 
   state.spareParts[id] = part;
-  state.indexes.skuToSparePartId[normSku] = id;
+  state.indexes.skuToSparePartId[toRtdbSafeIndexKey(normSku)] = id;
 
   if (part.availableQty > 0) {
     const lot = createStockLotRecord(state, actor, {

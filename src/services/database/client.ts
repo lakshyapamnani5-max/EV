@@ -814,6 +814,7 @@ export const erpClient = {
     currentMode = 'firebase';
     activeBusinessId = match.businessId;
     const safeUser = sanitizeUserAccount(match.user);
+    activeFirebaseUser = safeUser;
     const state = await this.getState();
     return { user: safeUser, state };
   },
