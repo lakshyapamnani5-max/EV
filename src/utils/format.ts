@@ -168,3 +168,11 @@ export function amountInWordsINR(num: number): string {
   res += ' Only';
   return res.replace(/\s+/g, ' ').trim();
 }
+
+export function toRtdbSafeIndexKey(val: string | undefined | null): string {
+  return (val || '')
+    .trim()
+    .toUpperCase()
+    .replace(/\s+/g, '')
+    .replace(/[.#$/[\]]/g, '_');
+}

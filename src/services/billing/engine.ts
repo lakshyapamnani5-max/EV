@@ -24,7 +24,13 @@ import type {
   UserAccount,
 } from '../../types';
 import { EXPENSE_ACCOUNTS } from '../../constants';
-import { generateId, normalizeIdentifier, round2, todayISO } from '../../utils/format';
+import {
+  generateId,
+  normalizeIdentifier,
+  round2,
+  todayISO,
+  toRtdbSafeIndexKey,
+} from '../../utils/format';
 import { calculateGstLine, maskAadhaar, maskPan } from '../../utils/gst';
 import {
   buildJournalLine,
@@ -345,7 +351,8 @@ export function getNextInvoiceNumberPreview(
 }
 
 function isInvoiceNumberUsed(state: BusinessDatabaseState, normalizedNum: string): boolean {
-  if (state.indexes.invoiceNumbers?.[normalizedNum]) return true;
+  const safeKey = toRtdbSafeIndexKey(normalizedNum);
+  if (state.indexes.invoiceNumbers?.[safeKey] || state.indexes.invoiceNumbers?.[normalizedNum]) return true;
   return Object.values(state.sales).some(
     (s) => s.status !== 'Draft' && normalizeIdentifier(s.invoiceNumber) === normalizedNum
   );
@@ -929,7 +936,7 @@ export function processSaleInvoice(
         );
         invoiceNumber = allocated.invoiceNumber;
         invoiceNumberOverridden = allocated.overridden;
-        ws.indexes.invoiceNumbers![normalizeIdentifier(invoiceNumber)] = id;
+        ws.indexes.invoiceNumbers![toRtdbSafeIndexKey(invoiceNumber)] = id;
       }
 
       const invoice: SaleInvoiceRecord = {

@@ -169,7 +169,7 @@ export const reserveInvoiceNumber = onCall(
       current.indexes.invoiceNumbers = current.indexes.invoiceNumbers || {};
 
       if (customInvoiceNumber && String(customInvoiceNumber).trim()) {
-        const norm = normalizeId(customInvoiceNumber);
+        const norm = normalizeId(customInvoiceNumber).replace(/[.#$/[\]]/g, '_');
         if (current.indexes.invoiceNumbers[norm]) {
           throw new HttpsError('already-exists', `Duplicate invoice number: ${customInvoiceNumber}`);
         }
@@ -185,7 +185,7 @@ export const reserveInvoiceNumber = onCall(
         let seq = Number(settings.seriesCounters[fy][series] || 1);
         const sep = prefix.endsWith('/') || prefix.endsWith('-') ? '' : '-';
         let candidate = `${prefix}${sep}${String(seq).padStart(3, '0')}`;
-        while (current.indexes.invoiceNumbers[normalizeId(candidate)]) {
+        while (current.indexes.invoiceNumbers[normalizeId(candidate).replace(/[.#$/[\]]/g, '_')]) {
           seq++;
           candidate = `${prefix}${sep}${String(seq).padStart(3, '0')}`;
         }
@@ -235,7 +235,7 @@ export const finalizeSaleInvoice = onCall(
       }
 
       if (invoice.status === 'Finalized') {
-        const normNo = normalizeId(invoice.invoiceNumber || '');
+        const normNo = normalizeId(invoice.invoiceNumber || '').replace(/[.#$/[\]]/g, '_');
         const existingOwner = currentData.indexes.invoiceNumbers[normNo];
         if (!normNo || (existingOwner && existingOwner !== invoice.id && existingOwner !== 'RESERVED')) {
           throw new HttpsError(

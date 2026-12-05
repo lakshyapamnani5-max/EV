@@ -473,9 +473,29 @@ export function MoneyPage() {
             <ArrowDownLeft className="h-4 w-4 text-emerald-600" />
             <span>Receive Money</span>
           </Button>
+          <Button
+            variant="secondary"
+            onClick={() => {
+              openModal('receive');
+              setForm((prev) => ({ ...prev, category: 'Advance Received' }));
+            }}
+          >
+            <ArrowDownLeft className="h-4 w-4 text-emerald-600" />
+            <span>Advance Received</span>
+          </Button>
           <Button variant="secondary" onClick={() => openModal('pay')}>
             <ArrowUpRight className="h-4 w-4 text-[#DC2626]" />
             <span>Pay Money</span>
+          </Button>
+          <Button
+            variant="secondary"
+            onClick={() => {
+              openModal('pay');
+              setForm((prev) => ({ ...prev, category: 'Advance Paid' }));
+            }}
+          >
+            <ArrowUpRight className="h-4 w-4 text-[#DC2626]" />
+            <span>Advance Paid</span>
           </Button>
           <Button variant="secondary" onClick={() => openModal('expense')}>
             <Receipt className="h-4 w-4 text-[#C2410C]" />

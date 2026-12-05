@@ -895,6 +895,18 @@ export function PartiesPage() {
             {/* Tab 3: Dedicated Dealer Stock & Ledger */}
             {statementTab === 'dealer_ledger' && (
               <div className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-xs text-[#737373]">
+                    Dispatched stock held by {selectedParty.name}, expected/earned commissions &amp; returns.
+                  </p>
+                  <Button
+                    size="sm"
+                    onClick={() => navigate(`/stock?tab=dealer_stock&dealerId=${selectedParty.id}`)}
+                  >
+                    <Truck className="h-3.5 w-3.5" />
+                    <span>Add Dealer Stock</span>
+                  </Button>
+                </div>
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                   <div className="p-3 rounded-lg bg-[#FFF7ED] border border-[#FED7AA]">
                     <p className="text-[11px] text-[#9A3412]">Stock Dispatched Value</p>
