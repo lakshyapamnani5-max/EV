@@ -2363,9 +2363,6 @@ export function BillingPage() {
                         </div>
                         <div className="w-1/2 p-1 flex flex-col justify-between">
                           <span className="text-[9px] text-neutral-600">Other References</span>
-                          <span className="text-[8.5px] leading-tight font-medium">
-                            SERVICE COMPULSORY EVERY 3 MONTHS TO MAINTAIN WARRANTY.
-                          </span>
                         </div>
                       </div>
 
@@ -2468,7 +2465,6 @@ export function BillingPage() {
                                     {item.chargerSerialNumber && (
                                       <div>CHARGER NO.- {item.chargerSerialNumber}</div>
                                     )}
-                                    <div>NON RTO VEHICLE SPEED LIMIT 25KM</div>
                                   </>
                                 ) : (
                                   item.skuOrChassis && <div>SKU / PART NO.- {item.skuOrChassis}</div>

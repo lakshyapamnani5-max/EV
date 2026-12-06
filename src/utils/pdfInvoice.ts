@@ -440,9 +440,6 @@ export function buildInvoicePdfDocument(invoice: SaleInvoiceRecord, profile: Bus
   doc.text(invoice.operationId ? invoice.operationId.slice(0, 16) : '', midX + 4, r3Y + 16);
 
   doc.text('Other References', colPayMid + 4, r3Y + 7);
-  doc.setFontSize(5.4);
-  doc.text('SERVICE COMPULSORY EVERY 3 MONTHS', colPayMid + 4, r3Y + 15);
-  doc.text('TO MAINTAIN WARRANTY.', colPayMid + 4, r3Y + 22);
 
   const r4H = 18;
   const r4Y = r3Y + r3H;
@@ -555,7 +552,6 @@ export function buildInvoicePdfDocument(invoice: SaleInvoiceRecord, profile: Bus
       if (item.controllerNumber) specs.push(`CONTROLLER NO.- ${item.controllerNumber}`);
       if (item.batterySerialNumber) specs.push(`BATTERY NO.- ${item.batterySerialNumber}`);
       if (item.chargerSerialNumber) specs.push(`CHARGER NO.- ${item.chargerSerialNumber}`);
-      specs.push('NON RTO VEHICLE SPEED LIMIT 25KM');
     } else if (item.skuOrChassis) {
       specs.push(`SKU / PART NO.- ${item.skuOrChassis}`);
     }
