@@ -7,14 +7,22 @@ import {
   addVehicleRecord,
   adjustSparePartDamage,
   calculateWeightedAverageCost,
+  getStockValuation,
+  removeStockWithAuthorization,
 } from '../../src/services/inventory/engine';
 import {
   addCashAndBankBalances,
+  attachOrReplacePurchasePdf,
+  computeDealerCommissionSummary,
+  createCreditNote,
   createParty,
+  dispatchStockToDealer,
+  getNextInvoiceNumberPreview,
   importOpeningBalances,
   processPurchase,
   processSaleInvoice,
   recordMoneyTransaction,
+  returnDealerStock,
   reverseSaleInvoice,
   runAtomicOperation,
   submitDailyClosing,
@@ -24,8 +32,20 @@ import {
   computeProfitAndLoss,
   computeTrialBalance,
   getCashAndBankBalances,
+  getInvestmentSummary,
 } from '../../src/services/accounting/engine';
-import { amountInWordsINR, formatDateIN, formatINR } from '../../src/utils/format';
+import {
+  amountInWordsINR,
+  formatDateIN,
+  formatINR,
+  isDateInRange,
+  sanitizeUserAccount,
+} from '../../src/utils/format';
+import {
+  buildInvoiceDisplayBreakdown,
+  buildInvoicePdfDocument,
+  getInvoiceDocumentMeta,
+} from '../../src/utils/pdfInvoice';
 
 function setupCleanBusiness() {
   const state = createEmptyBusinessState();
@@ -272,6 +292,7 @@ test('Invoice deducts stock, rejects insufficient stock, handles duplicate opera
     colour: 'Blue',
     chassisNumber: 'MD6TVS001',
     motorNumber: 'MTRTVS001',
+    controllerNumber: 'CTRLTVS001',
     batterySerialNumber: 'BATTVS001',
     purchaseCost: 100000,
     additionalLandedCost: 0,
@@ -497,6 +518,7 @@ test('Customer/supplier payments, money lent & borrowed, transfers, damage adjus
 test('Failed mid-transaction operation rolls back state cleanly with zero partial corruption', () => {
   const { state } = setupCleanBusiness();
   const cashBefore = getCashAndBankBalances(state).cashInHand;
+  const nextBefore = state.settings.nextGstInvoiceNumber;
 
   assert.throws(() => {
     runAtomicOperation(state, 'op_fail_midway', (ws) => {
@@ -506,7 +528,7 @@ test('Failed mid-transaction operation rolls back state cleanly with zero partia
   }, /Simulated downstream failure/);
 
   // Original state must remain completely untouched; op marked FAILED
-  assert.equal(state.settings.nextGstInvoiceNumber, 101);
+  assert.equal(state.settings.nextGstInvoiceNumber, nextBefore);
   assert.equal(getCashAndBankBalances(state).cashInHand, cashBefore);
   assert.equal(state.indexes.operationIds['op_fail_midway'].status, 'FAILED');
 });
@@ -529,7 +551,7 @@ test('Total Invested KPI tracks opening equity plus capital introduced minus own
   });
   assert.equal(getInvestmentSummary(state).totalInvested, 350000);
 
-  // Withdraw 30,000 owner drawings
+  // Withdraw 30,000 owner drawings (requires mandatory reason & owner authorization)
   recordMoneyTransaction(state, owner, {
     operationId: 'op_draw_1',
     branchId: DEFAULT_BRANCH_ID,
@@ -537,6 +559,8 @@ test('Total Invested KPI tracks opening equity plus capital introduced minus own
     category: 'Owner Withdrawal',
     mode: 'Cash',
     amount: 30000,
+    reason: 'Personal household withdrawal',
+    authorizedByOwner: true,
     description: 'Owner personal withdrawal',
   });
   const summary = getInvestmentSummary(state);
@@ -639,18 +663,22 @@ test('Directly adding Cash and Bank amounts increases balances; Cash/Bank sales 
   assert.equal(balances.cashInHand, 75000);
   assert.equal(balances.bankBalance, 250000);
 
-  // 2. Add an EV bike with paymentMode: 'Cash' (₹60,000) -> Cash decreases by 60,000
+  // 2. Add an EV bike with paymentMode: 'Cash' (₹60,000 inclusive) -> Cash decreases by 60,000
   const bike1 = addVehicleRecord(state, owner, {
     branchId: DEFAULT_BRANCH_ID,
     brand: 'Revolt',
     model: 'RV400',
     variant: 'Standard',
     colour: 'Rebel Red',
+    chassisNumber: 'REVCH001',
+    motorNumber: 'REVMOT001',
+    controllerNumber: 'REVCTRL001',
     purchaseCost: 60000,
     additionalLandedCost: 0,
     sellingPrice: 85000,
     hsnCode: '87116010',
     gstRate: 5,
+    gstInclusive: true,
     supplierId: supplier.id,
     supplierName: supplier.name,
     purchaseDate: '2026-11-26',
@@ -661,18 +689,22 @@ test('Directly adding Cash and Bank amounts increases balances; Cash/Bank sales 
   balances = getCashAndBankBalances(state);
   assert.equal(balances.cashInHand, 15000); // 75,000 - 60,000
 
-  // 3. Add an EV bike with paymentMode: 'Bank' (₹70,000) -> Bank decreases by 70,000
+  // 3. Add an EV bike with paymentMode: 'Bank' (₹70,000 inclusive) -> Bank decreases by 70,000
   const bike2 = addVehicleRecord(state, owner, {
     branchId: DEFAULT_BRANCH_ID,
     brand: 'Ola',
     model: 'S1 Air',
     variant: 'Standard',
     colour: 'Stellar Blue',
+    chassisNumber: 'OLACH002',
+    motorNumber: 'OLAMOT002',
+    controllerNumber: 'OLACTRL002',
     purchaseCost: 70000,
     additionalLandedCost: 0,
     sellingPrice: 95000,
     hsnCode: '87116010',
     gstRate: 5,
+    gstInclusive: true,
     supplierId: supplier.id,
     supplierName: supplier.name,
     purchaseDate: '2026-11-26',
@@ -961,3 +993,1516 @@ test('UPI QR payment URI, pending submission gate, rejection, and Admin approval
 });
 
 
+
+test('Lot-based GST tracking (5% vs 18% on same item) and GST Inclusive vs Exclusive calculations', async () => {
+  const { calculateGstLine } = await import('../../src/utils/gst');
+  const { state, owner, supplier, customer } = setupCleanBusiness();
+
+  // Exact inclusive/exclusive GST formula verification
+  const incl = calculateGstLine({
+    unitAmount: 10500,
+    quantity: 1,
+    gstRate: 5,
+    gstInclusive: true,
+    isTaxable: true,
+    isInterState: false,
+  });
+  assert.equal(incl.taxableAmount, 10000);
+  assert.equal(incl.gstAmount, 500);
+  assert.equal(incl.finalAmount, 10500);
+  assert.equal(incl.cgstAmount + incl.sgstAmount, 500);
+
+  const excl = calculateGstLine({
+    unitAmount: 10000,
+    quantity: 1,
+    gstRate: 18,
+    gstInclusive: false,
+    isTaxable: true,
+    isInterState: true,
+  });
+  assert.equal(excl.taxableAmount, 10000);
+  assert.equal(excl.gstAmount, 1800);
+  assert.equal(excl.igstAmount, 1800);
+  assert.equal(excl.finalAmount, 11800);
+
+  // Create one Battery SKU and purchase two lots with DIFFERENT GST rates (5% vs 18%)
+  const bat = addSparePartRecord(state, owner, {
+    branchId: DEFAULT_BRANCH_ID,
+    productCategory: 'Batteries',
+    name: '60V 30Ah Lithium Battery',
+    sku: 'BAT-6030',
+    category: 'Batteries',
+    brand: 'LFP',
+    hsnCode: '85076000',
+    gstRate: 18,
+    unit: 'Piece',
+    purchasePrice: 20000,
+    sellingPrice: 25000,
+    availableQty: 0,
+    minStock: 1,
+  });
+
+  processPurchase(state, owner, {
+    operationId: 'op_pur_lot_5',
+    branchId: DEFAULT_BRANCH_ID,
+    purchaseCategory: 'Batteries',
+    supplierId: supplier.id,
+    purchaseDate: '2026-11-26',
+    transportCharges: 0,
+    otherCharges: 0,
+    paymentMethod: 'Credit',
+    paidCashAmount: 0,
+    paidBankAmount: 0,
+    status: 'Finalized',
+    items: [
+      {
+        itemType: 'spare_part',
+        productCategory: 'Batteries',
+        sparePartId: bat.id,
+        quantity: 2,
+        unitCost: 21000,
+        gstInclusive: true, // 20,000 taxable + 1,000 GST = 21,000 each
+        gstRate: 5,
+      },
+    ],
+  });
+
+  processPurchase(state, owner, {
+    operationId: 'op_pur_lot_18',
+    branchId: DEFAULT_BRANCH_ID,
+    purchaseCategory: 'Batteries',
+    supplierId: supplier.id,
+    purchaseDate: '2026-11-27',
+    transportCharges: 0,
+    otherCharges: 0,
+    paymentMethod: 'Credit',
+    paidCashAmount: 0,
+    paidBankAmount: 0,
+    status: 'Finalized',
+    items: [
+      {
+        itemType: 'spare_part',
+        productCategory: 'Batteries',
+        sparePartId: bat.id,
+        quantity: 2,
+        unitCost: 20000,
+        gstInclusive: false,
+        gstRate: 18,
+      },
+    ],
+  });
+
+  const lots = Object.values(state.stockLots).filter((l) => l.itemId === bat.id);
+  const lot5 = lots.find((l) => l.gstRate === 5)!;
+  const lot18 = lots.find((l) => l.gstRate === 18)!;
+  assert.ok(lot5 && lot18, 'Two distinct lots (5% and 18%) must exist for same item');
+  assert.equal(lot5.availableQty, 2);
+  assert.equal(lot18.availableQty, 2);
+
+  // Selling from Lot 5% automatically fetches 5% GST even if product master has 18%
+  const { invoice: invLot5 } = processSaleInvoice(state, owner, {
+    operationId: 'op_sell_lot5',
+    branchId: DEFAULT_BRANCH_ID,
+    customerId: customer.id,
+    invoiceType: 'GST',
+    invoiceDate: '2026-11-28',
+    paymentMethod: 'Cash',
+    paidCashAmount: 26250,
+    paidBankAmount: 0,
+    status: 'Finalized',
+    items: [{ itemType: 'spare_part', itemId: bat.id, lotId: lot5.id, quantity: 1, unitPrice: 25000 }],
+  });
+  assert.equal(invLot5.items[0].gstRate, 5);
+  assert.equal(invLot5.gstTotal, 1250);
+  assert.equal(invLot5.grandTotal, 26250);
+  assert.equal(state.stockLots[lot5.id].availableQty, 1);
+
+  // Selling from Lot 18% automatically applies 18% GST
+  const { invoice: invLot18 } = processSaleInvoice(state, owner, {
+    operationId: 'op_sell_lot18',
+    branchId: DEFAULT_BRANCH_ID,
+    customerId: customer.id,
+    invoiceType: 'GST',
+    invoiceDate: '2026-11-28',
+    paymentMethod: 'Cash',
+    paidCashAmount: 29500,
+    paidBankAmount: 0,
+    status: 'Finalized',
+    items: [{ itemType: 'spare_part', itemId: bat.id, lotId: lot18.id, quantity: 1, unitPrice: 25000 }],
+  });
+  assert.equal(invLot18.items[0].gstRate, 18);
+  assert.equal(invLot18.gstTotal, 4500);
+  assert.equal(invLot18.grandTotal, 29500);
+  assert.equal(state.stockLots[lot18.id].availableQty, 1);
+  assert.equal(computeTrialBalance(state.journalEntries).isBalanced, true);
+});
+
+test('Mandatory Chassis/Motor/Controller, optional Battery/Charger, Additional Particulars, and Combined/Itemized Spares without fake stock', () => {
+  const { state, owner, supplier, customer } = setupCleanBusiness();
+
+  const bike = addVehicleRecord(state, owner, {
+    branchId: DEFAULT_BRANCH_ID,
+    brand: 'Ampere',
+    model: 'Magnus',
+    variant: 'EX',
+    colour: 'Red',
+    chassisNumber: 'AMPCH001',
+    motorNumber: 'AMPMOT001',
+    purchaseCost: 65000,
+    additionalLandedCost: 0,
+    sellingPrice: 80000,
+    hsnCode: '87116010',
+    gstRate: 5,
+    supplierId: supplier.id,
+    supplierName: supplier.name,
+    purchaseDate: '2026-11-25',
+    warrantyMonths: 36,
+    isOpeningStock: true,
+  });
+
+  // Missing mandatory controllerNumber must block finalization
+  assert.throws(
+    () =>
+      processSaleInvoice(state, owner, {
+        operationId: 'op_fail_ctrl',
+        branchId: DEFAULT_BRANCH_ID,
+        customerId: customer.id,
+        invoiceType: 'GST',
+        invoiceDate: '2026-11-26',
+        paymentMethod: 'Cash',
+        paidCashAmount: 84000,
+        paidBankAmount: 0,
+        status: 'Finalized',
+        items: [{ itemType: 'vehicle', itemId: bike.id, quantity: 1 }],
+      }),
+    /Controller Number/i
+  );
+
+  const spareCountBefore = Object.keys(state.spareParts).length;
+
+  // Providing controllerNumber on invoice succeeds WITHOUT battery/charger (optional)
+  // Plus itemized EV Spares & Accessories + 3-line Additional Particulars
+  const { invoice } = processSaleInvoice(state, owner, {
+    operationId: 'op_sale_ctrl_ok',
+    branchId: DEFAULT_BRANCH_ID,
+    customerId: customer.id,
+    invoiceType: 'GST',
+    invoiceDate: '2026-11-26',
+    paymentMethod: 'Cash',
+    paidCashAmount: 98000,
+    paidBankAmount: 0,
+    status: 'Finalized',
+    additionalParticulars: [
+      'Free accessories included',
+      'Battery warranty 2+1 years',
+      'Special customer agreement',
+    ],
+    sparesParticulars: [
+      { id: 'sp1', particular: 'Helmet', amount: 1500, gstRate: 18 },
+      { id: 'sp2', particular: 'Side Stand', amount: 500, gstRate: 18 },
+      { id: 'sp3', particular: 'Accessories Pack', amount: 12000, gstRate: 18 },
+    ],
+    sparesGstInclusive: true,
+    items: [
+      {
+        itemType: 'vehicle',
+        itemId: bike.id,
+        quantity: 1,
+        unitPrice: 80000,
+        controllerNumber: 'AMPCTRL001',
+      },
+    ],
+  });
+
+  // 80,000 + 5% (4,000) = 84,000 bike + 14,000 inclusive spares = 98,000
+  assert.equal(invoice.grandTotal, 98000);
+  assert.equal(invoice.items[0].controllerNumber, 'AMPCTRL001');
+  assert.equal(invoice.items[0].batterySerialNumber, undefined);
+  assert.equal(invoice.additionalParticulars?.length, 3);
+  assert.equal(invoice.sparesParticulars?.length, 3);
+  // Generic/itemized spares must NOT auto-create spare-part inventory records
+  assert.equal(Object.keys(state.spareParts).length, spareCountBefore);
+  assert.equal(computeTrialBalance(state.journalEntries).isBalanced, true);
+});
+
+test('Credit Notes update customer ledger and GST; restore inventory ONLY when physical return is included', () => {
+  const { state, owner, supplier, customer } = setupCleanBusiness();
+  const bike = addVehicleRecord(state, owner, {
+    branchId: DEFAULT_BRANCH_ID,
+    brand: 'Bajaj',
+    model: 'Chetak',
+    variant: 'Urbane',
+    colour: 'White',
+    chassisNumber: 'BAJCH001',
+    motorNumber: 'BAJMOT001',
+    controllerNumber: 'BAJCTRL001',
+    purchaseCost: 90000,
+    additionalLandedCost: 0,
+    sellingPrice: 100000,
+    hsnCode: '87116010',
+    gstRate: 5,
+    supplierId: supplier.id,
+    supplierName: supplier.name,
+    purchaseDate: '2026-11-25',
+    warrantyMonths: 36,
+    isOpeningStock: true,
+  });
+
+  const { invoice } = processSaleInvoice(state, owner, {
+    operationId: 'op_inv_cn_base',
+    branchId: DEFAULT_BRANCH_ID,
+    customerId: customer.id,
+    invoiceType: 'GST',
+    invoiceDate: '2026-11-26',
+    paymentMethod: 'Credit',
+    paidCashAmount: 0,
+    paidBankAmount: 0,
+    status: 'Finalized',
+    items: [{ itemType: 'vehicle', itemId: bike.id, quantity: 1 }],
+  });
+
+  assert.equal(invoice.grandTotal, 105000);
+  assert.equal(state.parties[customer.id].currentBalance, 105000);
+  assert.equal(state.vehicles[bike.id].status, 'Sold');
+
+  // 1. Price adjustment Credit Note ₹5,000 WITHOUT physical return -> vehicle stays Sold
+  const { creditNote: cnPrice } = createCreditNote(state, owner, {
+    operationId: 'op_cn_price_01',
+    branchId: DEFAULT_BRANCH_ID,
+    customerId: customer.id,
+    originalInvoiceId: invoice.id,
+    date: '2026-11-27',
+    type: 'Price Adjustment',
+    reason: 'Post-sale promotional rebate',
+    amount: 5000,
+    gstRate: 5,
+    includesPhysicalReturn: false,
+  });
+  assert.equal(cnPrice.totalAmount, 5000);
+  assert.equal(state.parties[customer.id].currentBalance, 100000);
+  assert.equal(state.vehicles[bike.id].status, 'Sold');
+
+  // 2. Physical Sales Return Credit Note ₹100,000 -> marks vehicle Returned (inventory restored)
+  createCreditNote(state, owner, {
+    operationId: 'op_cn_return_02',
+    branchId: DEFAULT_BRANCH_ID,
+    customerId: customer.id,
+    originalInvoiceId: invoice.id,
+    date: '2026-11-28',
+    type: 'Sales Return',
+    reason: 'Customer returned vehicle intact',
+    amount: 100000,
+    gstRate: 5,
+    includesPhysicalReturn: true,
+    returnedVehicleIds: [bike.id],
+  });
+  assert.equal(state.parties[customer.id].currentBalance, 0);
+  assert.equal(state.vehicles[bike.id].status, 'Returned');
+  assert.equal(computeTrialBalance(state.journalEntries).isBalanced, true);
+});
+
+test('Protected Stock Removal requires owner authorization, keeps audit trail, and preserves history', () => {
+  const { state, owner, supplier } = setupCleanBusiness();
+  const bike = addVehicleRecord(state, owner, {
+    branchId: DEFAULT_BRANCH_ID,
+    brand: 'Hero',
+    model: 'Vida V1',
+    variant: 'Pro',
+    colour: 'Orange',
+    chassisNumber: 'VIDACH001',
+    motorNumber: 'VIDAMOT001',
+    controllerNumber: 'VIDACTRL001',
+    purchaseCost: 85000,
+    additionalLandedCost: 0,
+    sellingPrice: 105000,
+    hsnCode: '87116010',
+    gstRate: 5,
+    supplierId: supplier.id,
+    supplierName: supplier.name,
+    purchaseDate: '2026-11-25',
+    warrantyMonths: 36,
+    isOpeningStock: true,
+  });
+
+  // Unauthorised attempt rejected
+  assert.throws(
+    () =>
+      removeStockWithAuthorization(state, owner, {
+        operationId: 'op_rem_unauth',
+        branchId: DEFAULT_BRANCH_ID,
+        itemType: 'vehicle',
+        itemId: bike.id,
+        quantity: 1,
+        reason: 'Damaged',
+        description: 'Fork bent in transit',
+        date: '2026-11-28',
+        ownerAuthorized: false,
+      }),
+    /Owner authorization/i
+  );
+
+  // Authorised removal marks Removed (does NOT delete record), creates StockAdjustment & Shrinkage Journal
+  const adj = removeStockWithAuthorization(state, owner, {
+    operationId: 'op_rem_ok',
+    branchId: DEFAULT_BRANCH_ID,
+    itemType: 'vehicle',
+    itemId: bike.id,
+    quantity: 1,
+    reason: 'Damaged',
+    description: 'Fork bent in transit',
+    date: '2026-11-28',
+    ownerAuthorized: true,
+    authorizedByUid: owner.uid,
+    authorizedByEmail: owner.email,
+  });
+
+  assert.ok(state.vehicles[bike.id], 'Historical vehicle record must never be permanently deleted');
+  assert.equal(state.vehicles[bike.id].status, 'Removed');
+  assert.equal(state.stockAdjustments[adj.id].reason, 'Damaged');
+  assert.equal(computeTrialBalance(state.journalEntries).isBalanced, true);
+});
+
+test('Expenses enforce mandatory reason & categories; Owner Withdrawal is never recorded as business expense', () => {
+  const { state, owner } = setupCleanBusiness();
+
+  assert.throws(
+    () =>
+      recordMoneyTransaction(state, owner, {
+        operationId: 'op_exp_noreason',
+        branchId: DEFAULT_BRANCH_ID,
+        date: '2026-11-28',
+        category: 'Expense',
+        mode: 'Cash',
+        amount: 1200,
+        expenseAccountCode: '5400',
+        description: 'Repair without reason',
+      }),
+    /Reason is mandatory/i
+  );
+
+  recordMoneyTransaction(state, owner, {
+    operationId: 'op_exp_ok',
+    branchId: DEFAULT_BRANCH_ID,
+    date: '2026-11-28',
+    category: 'Expense',
+    mode: 'Cash',
+    amount: 2500,
+    expenseAccountCode: '5520',
+    expenseCategory: 'Vehicle Maintenance',
+    reason: 'Showroom demo scooter brake pad & tyre alignment',
+    description: 'Demo vehicle servicing',
+  });
+
+  assert.throws(
+    () =>
+      recordMoneyTransaction(state, owner, {
+        operationId: 'op_draw_unauth',
+        branchId: DEFAULT_BRANCH_ID,
+        date: '2026-11-28',
+        category: 'Owner Withdrawal',
+        mode: 'Bank',
+        amount: 15000,
+        reason: 'Personal home expense transfer',
+        authorizedByOwner: false,
+        description: 'Unauthorized owner withdrawal',
+      }),
+    /Owner authorization/i
+  );
+
+  recordMoneyTransaction(state, owner, {
+    operationId: 'op_draw_ok',
+    branchId: DEFAULT_BRANCH_ID,
+    date: '2026-11-28',
+    category: 'Owner Withdrawal',
+    mode: 'Bank',
+    amount: 15000,
+    reason: 'Personal home expense transfer',
+    authorizedByOwner: true,
+    description: 'Owner bank withdrawal',
+  });
+
+  const pnl = computeProfitAndLoss(state.journalEntries);
+  // P&L Expenses must ONLY include ₹2,500 Vehicle Maintenance, NEVER the ₹15,000 Owner Withdrawal
+  assert.equal(pnl.totalExpenses, 2500);
+  assert.equal(computeTrialBalance(state.journalEntries).isBalanced, true);
+});
+
+test('Dealer Sales on Approval: Dispatch locks regular sale, Dealer Sale bills & commissions, Unsold Return restores stock', () => {
+  const { state, owner, supplier, customer } = setupCleanBusiness();
+  const dealer = createParty(state, owner, {
+    branchId: DEFAULT_BRANCH_ID,
+    name: 'Kalyan Sub-Dealer',
+    category: 'Dealer',
+    mobile: '9820000111',
+    address: 'Kalyan West',
+    state: 'Maharashtra',
+    stateCode: '27',
+    openingBalance: 0,
+  });
+
+  const bikeA = addVehicleRecord(state, owner, {
+    branchId: DEFAULT_BRANCH_ID,
+    brand: 'Okinawa',
+    model: 'PraisePro',
+    variant: 'Std',
+    colour: 'Gloss Red',
+    chassisNumber: 'OKICH101',
+    motorNumber: 'OKIMOT101',
+    controllerNumber: 'OKICTRL101',
+    purchaseCost: 70000,
+    additionalLandedCost: 0,
+    sellingPrice: 88000,
+    hsnCode: '87116010',
+    gstRate: 5,
+    supplierId: supplier.id,
+    supplierName: supplier.name,
+    purchaseDate: '2026-11-25',
+    warrantyMonths: 36,
+    isOpeningStock: true,
+  });
+
+  const bikeB = addVehicleRecord(state, owner, {
+    branchId: DEFAULT_BRANCH_ID,
+    brand: 'Okinawa',
+    model: 'Ridge+',
+    variant: 'Std',
+    colour: 'Black',
+    chassisNumber: 'OKICH102',
+    motorNumber: 'OKIMOT102',
+    controllerNumber: 'OKICTRL102',
+    purchaseCost: 60000,
+    additionalLandedCost: 0,
+    sellingPrice: 76000,
+    hsnCode: '87116010',
+    gstRate: 5,
+    supplierId: supplier.id,
+    supplierName: supplier.name,
+    purchaseDate: '2026-11-25',
+    warrantyMonths: 36,
+    isOpeningStock: true,
+  });
+
+  // 1. Dispatch both bikes on approval to Dealer (NOT a sale yet)
+  const { assignment: asgnA } = dispatchStockToDealer(state, owner, {
+    operationId: 'op_disp_a',
+    branchId: DEFAULT_BRANCH_ID,
+    dealerId: dealer.id,
+    itemType: 'vehicle',
+    itemId: bikeA.id,
+    quantity: 1,
+    dispatchDate: '2026-11-26',
+    agreedPrice: 84000,
+    commissionAmount: 2000,
+  });
+  const { assignment: asgnB } = dispatchStockToDealer(state, owner, {
+    operationId: 'op_disp_b',
+    branchId: DEFAULT_BRANCH_ID,
+    dealerId: dealer.id,
+    itemType: 'vehicle',
+    itemId: bikeB.id,
+    quantity: 1,
+    dispatchDate: '2026-11-26',
+    agreedPrice: 74000,
+  });
+
+  assert.equal(state.vehicles[bikeA.id].status, 'With Dealer');
+  assert.equal(Object.keys(state.sales).length, 0);
+
+  // 2. Regular Customer Invoice MUST block selling With Dealer stock
+  assert.throws(
+    () =>
+      processSaleInvoice(state, owner, {
+        operationId: 'op_block_reg_dealer',
+        branchId: DEFAULT_BRANCH_ID,
+        customerId: customer.id,
+        invoiceType: 'GST',
+        invoiceDate: '2026-11-27',
+        paymentMethod: 'Cash',
+        paidCashAmount: 88000,
+        paidBankAmount: 0,
+        status: 'Finalized',
+        items: [{ itemType: 'vehicle', itemId: bikeA.id, quantity: 1 }],
+      }),
+    /With Dealer/i
+  );
+
+  // 3. Finalize Dealer Sale for bikeA + Commission ₹2,000
+  const { invoice: dealerSale } = processSaleInvoice(state, owner, {
+    operationId: 'op_dealer_sale_a',
+    branchId: DEFAULT_BRANCH_ID,
+    customerId: dealer.id,
+    invoiceType: 'GST',
+    invoiceSeries: 'GST',
+    transactionType: 'DEALER_APPROVAL',
+    invoiceDate: '2026-11-27',
+    paymentMethod: 'Bank',
+    paidCashAmount: 0,
+    paidBankAmount: 88200,
+    dealerCommission: 2000,
+    status: 'Finalized',
+    items: [
+      {
+        itemType: 'vehicle',
+        itemId: bikeA.id,
+        dealerAssignmentId: asgnA.id,
+        quantity: 1,
+        unitPrice: 84000,
+      },
+    ],
+  });
+  assert.equal(dealerSale.grandTotal, 88200);
+  assert.equal(state.vehicles[bikeA.id].status, 'Sold');
+  assert.equal(state.dealerAssignments[asgnA.id].status, 'Sold');
+
+  // 4. Return unsold bikeB from dealer -> back to Available with original cost
+  returnDealerStock(state, owner, {
+    operationId: 'op_ret_b',
+    assignmentId: asgnB.id,
+    returnDate: '2026-11-28',
+    reason: 'Unsold consignment return',
+  });
+  assert.equal(state.vehicles[bikeB.id].status, 'Available');
+  assert.equal(state.vehicles[bikeB.id].totalCost, 60000);
+  assert.equal(state.dealerAssignments[asgnB.id].status, 'Returned');
+  assert.equal(computeTrialBalance(state.journalEntries).isBalanced, true);
+  assert.equal(computeBalanceSheet(state.journalEntries).isBalanced, true);
+});
+
+test('Editable unique invoice numbers, Owner Non-GST series, Aadhaar/PAN masking, and Purchase PDF version audit', () => {
+  const { state, owner, supplier } = setupCleanBusiness();
+
+  // Masked KYC storage check
+  const vipCust = createParty(state, owner, {
+    branchId: DEFAULT_BRANCH_ID,
+    name: 'Rohan Sharma',
+    category: 'Customer',
+    mobile: '9811112222',
+    address: 'Thane West',
+    aadhaarNumber: '456712349876',
+    panNumber: 'ABCDE1234F',
+    openingBalance: 0,
+  });
+  assert.equal(vipCust.aadhaarMasked, 'XXXX-XXXX-9876');
+  assert.equal(vipCust.panMasked, 'ABXXXX234F');
+  assert.equal(state.customerKyc[vipCust.id].aadhaarNumber, '456712349876');
+
+  const part = addSparePartRecord(state, owner, {
+    branchId: DEFAULT_BRANCH_ID,
+    name: 'Side Mirror Set',
+    sku: 'MIR-01',
+    category: 'Accessories',
+    brand: 'OEM',
+    hsnCode: '87141090',
+    gstRate: 18,
+    unit: 'Set',
+    purchasePrice: 300,
+    sellingPrice: 500,
+    availableQty: 5,
+    minStock: 1,
+    isOpeningStock: true,
+  });
+
+  // Owner Non-GST custom unique invoice number
+  const { invoice: ownInv } = processSaleInvoice(state, owner, {
+    operationId: 'op_own_custom',
+    branchId: DEFAULT_BRANCH_ID,
+    customerId: vipCust.id,
+    invoiceType: 'NON_GST',
+    invoiceSeries: 'OWNER_NON_GST',
+    customInvoiceNumber: 'OWN/2026-27/CUSTOM-01',
+    invoiceDate: '2026-11-28',
+    paymentMethod: 'Cash',
+    paidCashAmount: 500,
+    paidBankAmount: 0,
+    status: 'Finalized',
+    items: [{ itemType: 'spare_part', itemId: part.id, quantity: 1 }],
+  });
+  assert.equal(ownInv.invoiceNumber, 'OWN/2026-27/CUSTOM-01');
+  assert.equal(ownInv.invoiceNumberOverridden, true);
+
+  // Duplicate invoice number rejected even on new operation
+  assert.throws(
+    () =>
+      processSaleInvoice(state, owner, {
+        operationId: 'op_own_dup',
+        branchId: DEFAULT_BRANCH_ID,
+        customerId: vipCust.id,
+        invoiceType: 'NON_GST',
+        invoiceSeries: 'OWNER_NON_GST',
+        customInvoiceNumber: 'OWN/2026-27/CUSTOM-01',
+        invoiceDate: '2026-11-28',
+        paymentMethod: 'Cash',
+        paidCashAmount: 500,
+        paidBankAmount: 0,
+        status: 'Finalized',
+        items: [{ itemType: 'spare_part', itemId: part.id, quantity: 1 }],
+      }),
+    /Duplicate invoice number rejected/i
+  );
+
+  // Purchase PDF attachment + replace retains version 1 history
+  const { purchase } = processPurchase(state, owner, {
+    operationId: 'op_pur_pdf_01',
+    branchId: DEFAULT_BRANCH_ID,
+    purchaseCategory: 'Spare Parts',
+    supplierId: supplier.id,
+    purchaseDate: '2026-11-28',
+    transportCharges: 0,
+    otherCharges: 0,
+    paymentMethod: 'Bank',
+    paidCashAmount: 0,
+    paidBankAmount: 1770,
+    status: 'Finalized',
+    attachment: {
+      fileName: 'supplier-bill-v1.pdf',
+      contentType: 'application/pdf',
+      sizeBytes: 24500,
+      storagePath: 'businesses/biz/purchases/p1/bill-v1.pdf',
+      downloadUrl: 'https://example.local/bill-v1.pdf',
+      uploadedAt: 1700000000,
+      uploadedBy: owner.uid,
+      version: 1,
+    },
+    items: [{ itemType: 'spare_part', sparePartId: part.id, quantity: 5, unitCost: 300, gstRate: 18 }],
+  });
+
+  attachOrReplacePurchasePdf(state, owner, purchase.id, {
+    fileName: 'supplier-bill-v2-corrected.pdf',
+    contentType: 'application/pdf',
+    sizeBytes: 28100,
+    storagePath: 'businesses/biz/purchases/p1/bill-v2.pdf',
+    downloadUrl: 'https://example.local/bill-v2.pdf',
+    uploadedAt: 1700001000,
+    uploadedBy: owner.uid,
+  });
+
+  assert.equal(state.purchases[purchase.id].attachment?.version, 2);
+  assert.equal(state.purchases[purchase.id].attachment?.history?.length, 1);
+  assert.equal(state.purchases[purchase.id].attachment?.history?.[0].fileName, 'supplier-bill-v1.pdf');
+});
+
+test('Provisioned customer dealership workspace starts with 0000 in everything and isolates accounts', async () => {
+  const { createCustomerBusinessState } = await import('../../src/services/database/seed');
+  const defaultBiz = createEmptyBusinessState('admin@drona.in');
+  const customerUser = {
+    uid: 'cust_new_01',
+    businessId: 'biz_cust_new_01',
+    branchId: DEFAULT_BRANCH_ID,
+    name: 'New Dealer Owner',
+    email: 'newdealer@drona.in',
+    role: 'owner' as const,
+    permissions: defaultBiz.users['usr_owner_01'].permissions,
+    status: 'active' as const,
+    maxConcurrentLogins: 2,
+    isPlatformAdmin: false,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  };
+
+  const isolated = createCustomerBusinessState({
+    businessId: 'biz_cust_new_01',
+    dealershipName: 'Green Spark EV',
+    ownerUser: customerUser,
+  });
+
+  assert.equal(isolated.profile.id, 'biz_cust_new_01');
+  assert.equal(isolated.profile.businessName, 'Green Spark EV');
+  assert.equal(Object.keys(isolated.sales).length, 0);
+  assert.equal(Object.keys(isolated.purchases).length, 0);
+  assert.equal(Object.keys(isolated.vehicles).length, 0);
+  assert.equal(Object.keys(isolated.spareParts).length, 0);
+  assert.equal(Object.keys(isolated.parties).length, 0);
+  assert.equal(Object.keys(isolated.payments).length, 0);
+  assert.equal(Object.keys(isolated.journalEntries).length, 0);
+
+  const bal = getCashAndBankBalances(isolated);
+  assert.equal(bal.cashInHand, 0);
+  assert.equal(bal.bankBalance, 0);
+  assert.equal(bal.receivables, 0);
+  assert.equal(bal.payables, 0);
+
+  // Admin account is NOT present in the customer's dealership workspace
+  assert.equal(isolated.users['usr_owner_01'], undefined);
+  assert.equal(isolated.users['cust_new_01'].email, 'newdealer@drona.in');
+  assert.equal(isolated.users['cust_new_01'].isPlatformAdmin, false);
+});
+
+test('Draft balance calculates from actual payments only; tests unpaid, partial, and paid finalized invoices', () => {
+  const { state, owner, supplier, customer } = setupCleanBusiness();
+  const part = addSparePartRecord(state, owner, {
+    branchId: DEFAULT_BRANCH_ID,
+    productCategory: 'Chargers',
+    name: 'Charger 60V Draft Test',
+    sku: 'CHG-60V-DRF',
+    category: 'Chargers',
+    brand: 'OEM',
+    hsnCode: '85044090',
+    unit: 'Piece',
+    availableQty: 10,
+    minStock: 1,
+    purchasePrice: 4000,
+    sellingPrice: 10500,
+    gstRate: 5,
+    supplierId: supplier.id,
+    supplierName: supplier.name,
+  });
+
+  // 1. Draft with paymentMethod Cash and Rs 0 actually paid MUST remain unpaid (balanceDue = 10500, paidTotal = 0)
+  const { invoice: unpaidDraft } = processSaleInvoice(state, owner, {
+    operationId: 'op_unpaid_draft_01',
+    branchId: DEFAULT_BRANCH_ID,
+    customerId: customer.id,
+    invoiceType: 'GST',
+    invoiceSeries: 'GST',
+    invoiceDate: '2026-12-03',
+    paymentMethod: 'Cash',
+    paidCashAmount: 0,
+    paidBankAmount: 0,
+    status: 'Draft',
+    items: [
+      {
+        itemType: 'spare_part',
+        itemId: part.id,
+        quantity: 1,
+        unitPrice: 10500,
+        gstInclusive: true,
+      },
+    ],
+  });
+
+  assert.equal(unpaidDraft.status, 'Draft');
+  assert.equal(unpaidDraft.grandTotal, 10500);
+  assert.equal(unpaidDraft.paidTotal, 0);
+  assert.equal(unpaidDraft.balanceDue, 10500);
+  // Zero stock, party ledger, payment, or journal side effects from Draft
+  assert.equal(state.spareParts[part.id].availableQty, 10);
+  assert.equal(state.parties[customer.id].currentBalance, 0);
+  assert.equal(Object.keys(state.payments).length, 0);
+  const journalCountBeforeFinal = Object.keys(state.journalEntries).length;
+
+  // 2. Unpaid finalized invoice (Credit / Udhaar)
+  const { invoice: unpaidFinal } = processSaleInvoice(state, owner, {
+    operationId: 'op_unpaid_final_01',
+    branchId: DEFAULT_BRANCH_ID,
+    customerId: customer.id,
+    invoiceType: 'GST',
+    invoiceSeries: 'GST',
+    invoiceDate: '2026-12-03',
+    paymentMethod: 'Credit',
+    paidCashAmount: 0,
+    paidBankAmount: 0,
+    status: 'Finalized',
+    items: [
+      {
+        itemType: 'spare_part',
+        itemId: part.id,
+        quantity: 1,
+        unitPrice: 10500,
+        gstInclusive: true,
+      },
+    ],
+  });
+  assert.equal(unpaidFinal.status, 'Finalized');
+  assert.equal(unpaidFinal.paidTotal, 0);
+  assert.equal(unpaidFinal.balanceDue, 10500);
+
+  // 3. Partially paid finalized invoice
+  const { invoice: partialFinal } = processSaleInvoice(state, owner, {
+    operationId: 'op_partial_final_01',
+    branchId: DEFAULT_BRANCH_ID,
+    customerId: customer.id,
+    invoiceType: 'GST',
+    invoiceSeries: 'GST',
+    invoiceDate: '2026-12-03',
+    paymentMethod: 'Partial',
+    paidCashAmount: 4000,
+    paidBankAmount: 1500,
+    status: 'Finalized',
+    items: [
+      {
+        itemType: 'spare_part',
+        itemId: part.id,
+        quantity: 1,
+        unitPrice: 10500,
+        gstInclusive: true,
+      },
+    ],
+  });
+  assert.equal(partialFinal.status, 'Finalized');
+  assert.equal(partialFinal.paidTotal, 5500);
+  assert.equal(partialFinal.balanceDue, 5000);
+
+  // 4. Fully paid finalized invoice
+  const { invoice: paidFinal } = processSaleInvoice(state, owner, {
+    operationId: 'op_paid_final_01',
+    branchId: DEFAULT_BRANCH_ID,
+    customerId: customer.id,
+    invoiceType: 'GST',
+    invoiceSeries: 'GST',
+    invoiceDate: '2026-12-03',
+    paymentMethod: 'Cash',
+    paidCashAmount: 0,
+    paidBankAmount: 0,
+    status: 'Finalized',
+    items: [
+      {
+        itemType: 'spare_part',
+        itemId: part.id,
+        quantity: 1,
+        unitPrice: 10500,
+        gstInclusive: true,
+      },
+    ],
+  });
+  assert.equal(paidFinal.status, 'Finalized');
+  assert.equal(paidFinal.paidTotal, 10500);
+  assert.equal(paidFinal.balanceDue, 0);
+  assert.ok(Object.keys(state.journalEntries).length > journalCountBeforeFinal);
+  assert.equal(state.spareParts[part.id].availableQty, 7);
+});
+
+test('Draft preview and PDF output display DRAFT warning and withhold TAX INVOICE title until finalization', () => {
+  const { state, owner, supplier, customer } = setupCleanBusiness();
+  const veh = addVehicleRecord(state, owner, {
+    branchId: DEFAULT_BRANCH_ID,
+    brand: 'Ather',
+    model: '450S',
+    variant: 'Core',
+    colour: 'Space Grey',
+    chassisNumber: 'CH-PDF-TEST-01',
+    motorNumber: 'MT-PDF-TEST-01',
+    controllerNumber: 'CT-PDF-TEST-01',
+    hsnCode: '87116010',
+    purchaseCost: 85000,
+    additionalLandedCost: 0,
+    gstRate: 5,
+    sellingPrice: 105000,
+    purchaseDate: '2026-12-01',
+    warrantyMonths: 36,
+    supplierId: supplier.id,
+    supplierName: supplier.name,
+  });
+
+  const { invoice: draft } = processSaleInvoice(state, owner, {
+    operationId: 'op_pdf_draft_01',
+    branchId: DEFAULT_BRANCH_ID,
+    customerId: customer.id,
+    invoiceType: 'GST',
+    invoiceSeries: 'GST',
+    invoiceDate: '2026-12-03',
+    paymentMethod: 'Cash',
+    paidCashAmount: 0,
+    paidBankAmount: 0,
+    status: 'Draft',
+    additionalParticulars: ['Free helmet included'],
+    items: [{ itemType: 'vehicle', itemId: veh.id, quantity: 1, unitPrice: 105000, gstInclusive: true }],
+  });
+
+  const draftMeta = getInvoiceDocumentMeta(draft);
+  assert.equal(draftMeta.isDraft, true);
+  assert.equal(draftMeta.title, 'DRAFT — NOT A TAX INVOICE');
+  assert.equal(draftMeta.showOfficialTaxSummary, false);
+
+  const draftPdfRaw = buildInvoicePdfDocument(draft, state.profile).output();
+  assert.equal(draftPdfRaw.includes('NOT A TAX INVOICE'), true);
+  assert.equal(draftPdfRaw.includes('DRAFT'), true);
+  assert.equal(draftPdfRaw.includes('(TAX INVOICE)'), false);
+  assert.equal(draftPdfRaw.includes('Tax Amount'), false);
+  assert.equal(draftPdfRaw.includes('Outward CGST'), false);
+
+  const { invoice: finalized } = processSaleInvoice(state, owner, {
+    operationId: 'op_pdf_final_01',
+    draftId: draft.id,
+    branchId: DEFAULT_BRANCH_ID,
+    customerId: customer.id,
+    invoiceType: 'GST',
+    invoiceSeries: 'GST',
+    invoiceDate: '2026-12-03',
+    paymentMethod: 'Cash',
+    paidCashAmount: 0,
+    paidBankAmount: 0,
+    status: 'Finalized',
+    additionalParticulars: ['Free helmet included'],
+    items: [{ itemType: 'vehicle', itemId: veh.id, quantity: 1, unitPrice: 105000, gstInclusive: true }],
+  });
+
+  const finalMeta = getInvoiceDocumentMeta(finalized);
+  assert.equal(finalMeta.isDraft, false);
+  assert.equal(finalMeta.title, 'TAX INVOICE');
+  assert.equal(finalMeta.showOfficialTaxSummary, true);
+
+  const finalPdfRaw = buildInvoicePdfDocument(finalized, state.profile).output();
+  assert.equal(finalPdfRaw.includes('TAX INVOICE'), true);
+  assert.equal(finalPdfRaw.includes('NOT A TAX INVOICE'), false);
+  assert.equal(finalPdfRaw.includes('DRAFT'), false);
+  assert.equal(finalPdfRaw.includes('Tax Amount'), true);
+  assert.equal(finalPdfRaw.includes('Outward CGST'), true);
+});
+
+test('Complete Draft lifecycle: create, edit in-place without duplicates/counters, finalize once, lock finalized, retry idempotency', () => {
+  const { state, owner, supplier, customer } = setupCleanBusiness();
+  const fy = state.settings.financialYear;
+  const counterBefore = state.settings.seriesCounters![fy].GST;
+
+  const veh = addVehicleRecord(state, owner, {
+    branchId: DEFAULT_BRANCH_ID,
+    brand: 'Ola',
+    model: 'S1',
+    variant: 'Air',
+    colour: 'Coral Glam',
+    chassisNumber: 'CH-DRF-LIFE-01',
+    motorNumber: 'MT-DRF-LIFE-01',
+    controllerNumber: 'CT-DRF-LIFE-01',
+    hsnCode: '87116010',
+    purchaseCost: 80000,
+    additionalLandedCost: 0,
+    gstRate: 5,
+    sellingPrice: 100000,
+    purchaseDate: '2026-12-01',
+    warrantyMonths: 36,
+    supplierId: supplier.id,
+    supplierName: supplier.name,
+  });
+
+  // 1. Create Draft
+  const { invoice: created } = processSaleInvoice(state, owner, {
+    operationId: 'op_life_1',
+    branchId: DEFAULT_BRANCH_ID,
+    customerId: customer.id,
+    invoiceType: 'GST',
+    invoiceSeries: 'GST',
+    invoiceDate: '2026-12-03',
+    paymentMethod: 'Cash',
+    paidCashAmount: 0,
+    paidBankAmount: 0,
+    status: 'Draft',
+    notes: 'Initial draft note',
+    items: [{ itemType: 'vehicle', itemId: veh.id, quantity: 1, unitPrice: 95000, gstInclusive: false }],
+  });
+  assert.equal(Object.keys(state.sales).length, 1);
+  assert.equal(state.settings.seriesCounters![fy].GST, counterBefore);
+  assert.ok(created.invoiceNumber.startsWith('DRAFT-'));
+
+  // 2. Edit the same Draft in place
+  const { invoice: edited } = processSaleInvoice(state, owner, {
+    operationId: 'op_life_2',
+    draftId: created.id,
+    branchId: DEFAULT_BRANCH_ID,
+    customerId: customer.id,
+    invoiceType: 'GST',
+    invoiceSeries: 'GST',
+    invoiceDate: '2026-12-03',
+    paymentMethod: 'Bank',
+    paidCashAmount: 0,
+    paidBankAmount: 0,
+    status: 'Draft',
+    additionalParticulars: ['Free ceramic coating'],
+    notes: 'Updated draft note',
+    items: [{ itemType: 'vehicle', itemId: veh.id, quantity: 1, unitPrice: 100000, gstInclusive: true }],
+  });
+  assert.equal(edited.id, created.id);
+  assert.equal(edited.invoiceNumber, created.invoiceNumber);
+  assert.equal(edited.grandTotal, 100000);
+  assert.equal(edited.balanceDue, 100000);
+  assert.equal(edited.paidTotal, 0);
+  assert.equal(edited.notes, 'Updated draft note');
+  assert.equal(Object.keys(state.sales).length, 1);
+  assert.equal(state.settings.seriesCounters![fy].GST, counterBefore);
+  assert.equal(state.vehicles[veh.id].status, 'Available');
+
+  // 3. Finalize Draft with operationId retry test (duplicate click)
+  const firstFin = processSaleInvoice(state, owner, {
+    operationId: 'op_life_fin_once',
+    draftId: created.id,
+    branchId: DEFAULT_BRANCH_ID,
+    customerId: customer.id,
+    invoiceType: 'GST',
+    invoiceSeries: 'GST',
+    customInvoiceNumber: edited.invoiceNumber, // Ensure UI DRAFT-xxx does not stay as finalized number
+    invoiceDate: '2026-12-03',
+    paymentMethod: 'Bank',
+    paidCashAmount: 0,
+    paidBankAmount: 0,
+    status: 'Finalized',
+    items: [{ itemType: 'vehicle', itemId: veh.id, quantity: 1, unitPrice: 100000, gstInclusive: true }],
+  });
+  const secondFin = processSaleInvoice(state, owner, {
+    operationId: 'op_life_fin_once',
+    draftId: created.id,
+    branchId: DEFAULT_BRANCH_ID,
+    customerId: customer.id,
+    invoiceType: 'GST',
+    invoiceSeries: 'GST',
+    invoiceDate: '2026-12-03',
+    paymentMethod: 'Bank',
+    paidCashAmount: 0,
+    paidBankAmount: 0,
+    status: 'Finalized',
+    items: [{ itemType: 'vehicle', itemId: veh.id, quantity: 1, unitPrice: 100000, gstInclusive: true }],
+  });
+
+  assert.equal(secondFin.deduplicated, true);
+  assert.equal(firstFin.invoice.id, created.id);
+  assert.equal(firstFin.invoice.status, 'Finalized');
+  assert.equal(firstFin.invoice.invoiceNumber.startsWith('DRAFT-'), false);
+  assert.equal(firstFin.invoice.paidTotal, 100000);
+  assert.equal(firstFin.invoice.balanceDue, 0);
+  assert.equal(state.vehicles[veh.id].status, 'Sold');
+  assert.equal(Object.keys(state.sales).length, 1);
+
+  // 4. Attempting to re-edit or re-finalize an already Finalized invoice with a new operationId MUST fail
+  assert.throws(
+    () =>
+      processSaleInvoice(state, owner, {
+        operationId: 'op_life_reedit_fail',
+        draftId: created.id,
+        branchId: DEFAULT_BRANCH_ID,
+        customerId: customer.id,
+        invoiceType: 'GST',
+        invoiceSeries: 'GST',
+        invoiceDate: '2026-12-03',
+        paymentMethod: 'Bank',
+        paidCashAmount: 0,
+        paidBankAmount: 0,
+        status: 'Draft',
+        items: [{ itemType: 'vehicle', itemId: veh.id, quantity: 1, unitPrice: 100000, gstInclusive: true }],
+      }),
+    /Only Draft invoices can be edited or finalized/
+  );
+});
+
+test('Dealer stock lifecycle & commission preservation: dispatch -> draft -> edit -> finalize, and dispatch -> return, including 0 and ₹500 commission', () => {
+  const { state, owner, supplier, customer } = setupCleanBusiness();
+  const dealer1 = createParty(state, owner, {
+    branchId: DEFAULT_BRANCH_ID,
+    name: 'Smart Motors',
+    category: 'Dealer',
+    mobile: '9811111111',
+    address: 'Thane West',
+    openingBalance: 0,
+  });
+  const dealer2 = createParty(state, owner, {
+    branchId: DEFAULT_BRANCH_ID,
+    name: 'Metro EV Dealer',
+    category: 'Dealer',
+    mobile: '9822222222',
+    address: 'Vashi',
+    openingBalance: 0,
+  });
+
+  const veh1 = addVehicleRecord(state, owner, {
+    branchId: DEFAULT_BRANCH_ID,
+    brand: 'SmartEV',
+    model: 'Runner',
+    variant: 'DX',
+    colour: 'Orange',
+    chassisNumber: 'CH-DLR-01',
+    motorNumber: 'MT-DLR-01',
+    controllerNumber: 'CT-DLR-01',
+    hsnCode: '87116010',
+    purchaseCost: 9000,
+    additionalLandedCost: 0,
+    gstRate: 5,
+    sellingPrice: 10500,
+    purchaseDate: '2026-12-01',
+    warrantyMonths: 36,
+    supplierId: supplier.id,
+    supplierName: supplier.name,
+  });
+
+  // 1. Dispatch veh1 with ₹500 commission to Smart Motors
+  const { assignment: assign1 } = dispatchStockToDealer(state, owner, {
+    operationId: 'op_dlr_disp_1',
+    branchId: DEFAULT_BRANCH_ID,
+    dealerId: dealer1.id,
+    itemType: 'vehicle',
+    itemId: veh1.id,
+    quantity: 1,
+    agreedPrice: 10500,
+    commissionAmount: 500,
+    dispatchDate: '2026-12-02',
+  });
+  assert.equal(state.vehicles[veh1.id].status, 'With Dealer');
+  assert.equal(state.parties[dealer1.id].currentBalance, 0);
+
+  // Expected commission = 500, Earned = 0, Paid = 0 before sale
+  const summaryAfterDisp = computeDealerCommissionSummary(state, dealer1.id);
+  assert.equal(summaryAfterDisp.heldUnits, 1);
+  assert.equal(summaryAfterDisp.expectedCommission, 500);
+  assert.equal(summaryAfterDisp.earnedCommission, 0);
+  assert.equal(summaryAfterDisp.paidCommission, 0);
+
+  // Prevent double dispatch to dealer2 or showroom customer sale while held
+  assert.throws(
+    () =>
+      dispatchStockToDealer(state, owner, {
+        operationId: 'op_dlr_disp_dup',
+        branchId: DEFAULT_BRANCH_ID,
+        dealerId: dealer2.id,
+        itemType: 'vehicle',
+        itemId: veh1.id,
+        quantity: 1,
+        agreedPrice: 10500,
+        commissionAmount: 0,
+        dispatchDate: '2026-12-02',
+      }),
+    /must be Available/
+  );
+  assert.throws(
+    () =>
+      processSaleInvoice(state, owner, {
+        operationId: 'op_reg_on_held',
+        branchId: DEFAULT_BRANCH_ID,
+        customerId: customer.id,
+        invoiceType: 'GST',
+        invoiceDate: '2026-12-03',
+        paymentMethod: 'Cash',
+        paidCashAmount: 0,
+        paidBankAmount: 0,
+        status: 'Finalized',
+        items: [{ itemType: 'vehicle', itemId: veh1.id, quantity: 1, unitPrice: 10500, gstInclusive: true }],
+      }),
+    /currently With Dealer/
+  );
+
+  // 2. Draft dealer invoice SM-2026-102 (₹10,500 total, ₹500 expected commission, ₹0 paid)
+  const { invoice: dlrDraft } = processSaleInvoice(state, owner, {
+    operationId: 'op_dlr_draft_1',
+    branchId: DEFAULT_BRANCH_ID,
+    customerId: dealer1.id,
+    transactionType: 'DEALER_APPROVAL',
+    invoiceType: 'NON_GST',
+    customInvoiceNumber: 'SM-2026-102',
+    invoiceDate: '2026-12-03',
+    paymentMethod: 'Credit',
+    paidCashAmount: 0,
+    paidBankAmount: 0,
+    dealerCommission: 500,
+    status: 'Draft',
+    items: [
+      {
+        itemType: 'vehicle',
+        itemId: veh1.id,
+        dealerAssignmentId: assign1.id,
+        quantity: 1,
+        unitPrice: 10500,
+        gstInclusive: false,
+      },
+    ],
+  });
+  assert.equal(dlrDraft.status, 'Draft');
+  assert.equal(dlrDraft.grandTotal, 10500);
+  assert.equal(dlrDraft.dealerCommission, 500);
+  assert.equal(dlrDraft.paidTotal, 0);
+  assert.equal(dlrDraft.balanceDue, 10000); // 10,500 - 500 net collectible, ₹0 paid
+  // Unit remains With Dealer and earned commission remains 0 during Draft
+  assert.equal(state.vehicles[veh1.id].status, 'With Dealer');
+  assert.equal(state.dealerAssignments[assign1.id].remainingQuantity, 1);
+  assert.equal(state.parties[dealer1.id].currentBalance, 0);
+  const summaryAfterDraft = computeDealerCommissionSummary(state, dealer1.id);
+  assert.equal(summaryAfterDraft.expectedCommission, 500);
+  assert.equal(summaryAfterDraft.earnedCommission, 0);
+
+  // 3. Edit and finalize draft dealer invoice
+  const { invoice: dlrFinal } = processSaleInvoice(state, owner, {
+    operationId: 'op_dlr_fin_1',
+    draftId: dlrDraft.id,
+    branchId: DEFAULT_BRANCH_ID,
+    customerId: dealer1.id,
+    transactionType: 'DEALER_APPROVAL',
+    invoiceType: 'NON_GST',
+    invoiceDate: '2026-12-03',
+    paymentMethod: 'Credit',
+    paidCashAmount: 0,
+    paidBankAmount: 0,
+    dealerCommission: 500,
+    status: 'Finalized',
+    items: [
+      {
+        itemType: 'vehicle',
+        itemId: veh1.id,
+        dealerAssignmentId: assign1.id,
+        quantity: 1,
+        unitPrice: 10500,
+        gstInclusive: false,
+      },
+    ],
+  });
+  assert.equal(dlrFinal.status, 'Finalized');
+  assert.equal(state.vehicles[veh1.id].status, 'Sold');
+  assert.equal(state.dealerAssignments[assign1.id].status, 'Sold');
+  assert.equal(state.dealerAssignments[assign1.id].remainingQuantity, 0);
+  assert.equal(state.parties[dealer1.id].currentBalance, 10000);
+  const summaryAfterFin = computeDealerCommissionSummary(state, dealer1.id);
+  assert.equal(summaryAfterFin.heldUnits, 0);
+  assert.equal(summaryAfterFin.expectedCommission, 500);
+  assert.equal(summaryAfterFin.earnedCommission, 500);
+
+  // Prevent double finalization of the already sold vehicle
+  assert.throws(
+    () =>
+      processSaleInvoice(state, owner, {
+        operationId: 'op_dlr_fin_double',
+        branchId: DEFAULT_BRANCH_ID,
+        customerId: dealer1.id,
+        transactionType: 'DEALER_APPROVAL',
+        invoiceType: 'NON_GST',
+        invoiceDate: '2026-12-03',
+        paymentMethod: 'Credit',
+        paidCashAmount: 0,
+        paidBankAmount: 0,
+        status: 'Finalized',
+        items: [{ itemType: 'vehicle', itemId: veh1.id, quantity: 1, unitPrice: 10500 }],
+      }),
+    /not available/
+  );
+
+  // 4. Test zero-commission dispatch -> return restores showroom availability and clears commission
+  const veh2 = addVehicleRecord(state, owner, {
+    branchId: DEFAULT_BRANCH_ID,
+    brand: 'SmartEV',
+    model: 'Lite',
+    variant: 'Base',
+    colour: 'White',
+    chassisNumber: 'CH-DLR-02',
+    motorNumber: 'MT-DLR-02',
+    controllerNumber: 'CT-DLR-02',
+    hsnCode: '87116010',
+    purchaseCost: 8500,
+    additionalLandedCost: 0,
+    gstRate: 5,
+    sellingPrice: 10000,
+    purchaseDate: '2026-12-01',
+    warrantyMonths: 36,
+    supplierId: supplier.id,
+    supplierName: supplier.name,
+  });
+  const { assignment: assign2 } = dispatchStockToDealer(state, owner, {
+    operationId: 'op_dlr_disp_2',
+    branchId: DEFAULT_BRANCH_ID,
+    dealerId: dealer2.id,
+    itemType: 'vehicle',
+    itemId: veh2.id,
+    quantity: 1,
+    agreedPrice: 10000,
+    commissionAmount: 0,
+    dispatchDate: '2026-12-02',
+  });
+  assert.equal(state.vehicles[veh2.id].status, 'With Dealer');
+  returnDealerStock(state, owner, {
+    operationId: 'op_dlr_ret_2',
+    assignmentId: assign2.id,
+    returnQuantity: 1,
+    returnDate: '2026-12-03',
+    reason: 'Unsold stock returned',
+  });
+  assert.equal(state.vehicles[veh2.id].status, 'Available');
+  assert.equal(state.dealerAssignments[assign2.id].status, 'Returned');
+  const d2Summary = computeDealerCommissionSummary(state, dealer2.id);
+  assert.equal(d2Summary.expectedCommission, 0);
+  assert.equal(d2Summary.earnedCommission, 0);
+  assert.equal(d2Summary.heldUnits, 0);
+});
+
+test('Reports P&L respects date range boundaries (Nov 30 excluded from Dec 1-3) and user accounts never leak plain-text password or KYC on invoices', () => {
+  const { state, owner, supplier, customer } = setupCleanBusiness();
+  customer.aadhaarMasked = 'XXXX-XXXX-9012';
+  customer.panMasked = 'ABCXX1234K';
+  const part = addSparePartRecord(state, owner, {
+    branchId: DEFAULT_BRANCH_ID,
+    productCategory: 'Batteries',
+    name: 'Battery Pack 48V',
+    sku: 'BAT-48V-RPT',
+    category: 'Batteries',
+    brand: 'OEM',
+    hsnCode: '85076000',
+    unit: 'Piece',
+    availableQty: 5,
+    minStock: 1,
+    purchasePrice: 5000,
+    sellingPrice: 10000,
+    gstRate: 5,
+    supplierId: supplier.id,
+    supplierName: supplier.name,
+  });
+
+  // Sale on 30 November
+  processSaleInvoice(state, owner, {
+    operationId: 'op_nov_30',
+    branchId: DEFAULT_BRANCH_ID,
+    customerId: customer.id,
+    invoiceType: 'GST',
+    invoiceDate: '2026-11-30',
+    paymentMethod: 'Cash',
+    paidCashAmount: 0,
+    paidBankAmount: 0,
+    status: 'Finalized',
+    items: [{ itemType: 'spare_part', itemId: part.id, quantity: 1, unitPrice: 10000, gstInclusive: false }],
+  });
+
+  // Sale on 2 December
+  const { invoice: decSale } = processSaleInvoice(state, owner, {
+    operationId: 'op_dec_02',
+    branchId: DEFAULT_BRANCH_ID,
+    customerId: customer.id,
+    invoiceType: 'GST',
+    invoiceDate: '2026-12-02',
+    paymentMethod: 'Cash',
+    paidCashAmount: 0,
+    paidBankAmount: 0,
+    status: 'Finalized',
+    items: [{ itemType: 'spare_part', itemId: part.id, quantity: 1, unitPrice: 10000, gstInclusive: false }],
+  });
+
+  const novDecTotalPnl = computeProfitAndLoss(state.journalEntries);
+  const decOnlyPnl = computeProfitAndLoss(state.journalEntries, {
+    from: '2026-12-01',
+    to: '2026-12-03',
+  });
+  assert.equal(novDecTotalPnl.spareSales, 20000);
+  assert.equal(decOnlyPnl.spareSales, 10000);
+  assert.equal(isDateInRange('2026-11-30', '2026-12-01', '2026-12-03'), false);
+  assert.equal(isDateInRange('2026-12-02T23:59:00Z', '2026-12-01', '2026-12-03'), true);
+  assert.equal(formatDateIN('2026-12-01'), '01/12/2026');
+
+  // Security check: plain-text issuedPassword stripped by sanitizeUserAccount
+  const legacyAcc = { ...owner, issuedPassword: 'SecretPassword123' };
+  const cleanedAcc = sanitizeUserAccount(legacyAcc);
+  assert.equal('issuedPassword' in cleanedAcc, false);
+
+  // Invoice PDF breakdown / document omits Aadhaar & PAN PII
+  const pdfText = buildInvoicePdfDocument(decSale, state.profile).output();
+  assert.equal(pdfText.includes('9012'), false);
+  assert.equal(pdfText.includes('ABCXX1234K'), false);
+  const breakdown = buildInvoiceDisplayBreakdown(decSale);
+  assert.equal(breakdown.hsnRows.length > 0, true);
+});
+
+test('Deleting opening stock removes its value from Total Invested and Current Stock Value cleanly', () => {
+  const state = createEmptyBusinessState();
+  const owner = state.users['usr_owner_01'];
+  const supplier = createParty(state, owner, {
+    branchId: DEFAULT_BRANCH_ID,
+    name: 'EV OEM',
+    category: 'Supplier',
+    mobile: '9800000011',
+    address: 'Pune',
+    openingBalance: 0,
+  });
+
+  const bike = addVehicleRecord(state, owner, {
+    branchId: DEFAULT_BRANCH_ID,
+    brand: 'Ampere',
+    model: 'Nexus',
+    variant: 'EX',
+    colour: 'White',
+    chassisNumber: 'CH-DEL-INV-01',
+    motorNumber: 'MT-DEL-INV-01',
+    controllerNumber: 'CT-DEL-INV-01',
+    hsnCode: '87116010',
+    purchaseCost: 90000,
+    additionalLandedCost: 0,
+    sellingPrice: 110000,
+    gstRate: 5,
+    supplierId: supplier.id,
+    supplierName: supplier.name,
+    purchaseDate: '2026-12-03',
+    warrantyMonths: 36,
+    isOpeningStock: true,
+  });
+
+  assert.equal(getInvestmentSummary(state).totalInvested, 90000);
+  assert.equal(getStockValuation(state).totalStockValue, 90000);
+
+  removeStockWithAuthorization(state, owner, {
+    operationId: 'op_del_open_veh',
+    branchId: DEFAULT_BRANCH_ID,
+    itemType: 'vehicle',
+    itemId: bike.id,
+    quantity: 1,
+    reason: 'Wrong Entry',
+    description: 'Entered by mistake',
+    date: '2026-12-03',
+    ownerAuthorized: true,
+    authorizedByUid: owner.uid,
+    authorizedByEmail: owner.email,
+  });
+
+  assert.equal(getInvestmentSummary(state).totalInvested, 0);
+  assert.equal(getStockValuation(state).totalStockValue, 0);
+  assert.equal(computeTrialBalance(state.journalEntries).isBalanced, true);
+});
+
+test('Custom bill types (Import / Export) allocate independent prefixes, GST modes, and invoice headings', () => {
+  const { state, owner, supplier, customer } = setupCleanBusiness();
+  state.settings.customBillTypes = [
+    { id: 'BT_IMPORT', name: 'Import', prefix: 'IMP/2026-27/', isGst: true, nextNumber: 1 },
+    { id: 'BT_EXPORT', name: 'Export', prefix: 'EXP/2026-27/', isGst: false, nextNumber: 1 },
+  ];
+
+  const part = addSparePartRecord(state, owner, {
+    branchId: DEFAULT_BRANCH_ID,
+    productCategory: 'Batteries',
+    name: 'LFP Battery 60V',
+    sku: 'BAT-IMP-60V',
+    category: 'Batteries',
+    brand: 'OEM',
+    hsnCode: '85076000',
+    unit: 'Piece',
+    availableQty: 10,
+    minStock: 1,
+    purchasePrice: 15000,
+    sellingPrice: 20000,
+    gstRate: 5,
+    supplierId: supplier.id,
+    supplierName: supplier.name,
+  });
+
+  assert.equal(getNextInvoiceNumberPreview(state, 'BT_IMPORT'), 'IMP/2026-27/001');
+  assert.equal(getNextInvoiceNumberPreview(state, 'BT_EXPORT'), 'EXP/2026-27/001');
+
+  const gstNextBefore = getNextInvoiceNumberPreview(state, 'GST');
+
+  const { invoice: impInv } = processSaleInvoice(state, owner, {
+    operationId: 'op_bt_imp_1',
+    branchId: DEFAULT_BRANCH_ID,
+    customerId: customer.id,
+    invoiceType: 'GST',
+    invoiceSeries: 'BT_IMPORT',
+    invoiceDate: '2026-12-03',
+    paymentMethod: 'Bank',
+    paidCashAmount: 0,
+    paidBankAmount: 0,
+    status: 'Finalized',
+    items: [{ itemType: 'spare_part', itemId: part.id, quantity: 1, unitPrice: 20000, gstInclusive: false }],
+  });
+
+  assert.equal(impInv.invoiceNumber, 'IMP/2026-27/001');
+  assert.equal(impInv.invoiceSeries, 'BT_IMPORT');
+  assert.equal(impInv.customBillTypeName, 'Import');
+  assert.equal(impInv.invoiceType, 'GST');
+  assert.equal(impInv.gstTotal, 1000);
+  assert.equal(getInvoiceDocumentMeta(impInv).title, 'IMPORT — TAX INVOICE');
+  assert.equal(getNextInvoiceNumberPreview(state, 'BT_IMPORT'), 'IMP/2026-27/002');
+  assert.equal(getNextInvoiceNumberPreview(state, 'GST'), gstNextBefore);
+
+  const { invoice: expInv } = processSaleInvoice(state, owner, {
+    operationId: 'op_bt_exp_1',
+    branchId: DEFAULT_BRANCH_ID,
+    customerId: customer.id,
+    invoiceType: 'GST', // Overridden by BT_EXPORT.isGst = false
+    invoiceSeries: 'BT_EXPORT',
+    invoiceDate: '2026-12-03',
+    paymentMethod: 'Bank',
+    paidCashAmount: 0,
+    paidBankAmount: 0,
+    status: 'Finalized',
+    items: [{ itemType: 'spare_part', itemId: part.id, quantity: 1, unitPrice: 20000, gstInclusive: false }],
+  });
+
+  assert.equal(expInv.invoiceNumber, 'EXP/2026-27/001');
+  assert.equal(expInv.customBillTypeName, 'Export');
+  assert.equal(expInv.invoiceType, 'NON_GST');
+  assert.equal(expInv.gstTotal, 0);
+  assert.equal(getInvoiceDocumentMeta(expInv).title, 'EXPORT — BILL OF SUPPLY');
+});

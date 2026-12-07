@@ -110,7 +110,7 @@ export function AppShell() {
       {/* Desktop Collapsible Sidebar */}
       <aside
         className={cn(
-          'hidden lg:flex flex-col bg-white border-r border-[#E5E7EB] shrink-0 transition-[width] duration-150 no-print',
+          'hidden lg:flex flex-col sticky top-0 h-screen overflow-y-auto bg-white border-r border-[#E5E7EB] shrink-0 transition-[width] duration-150 no-print',
           collapsed ? 'w-[76px]' : 'w-[248px]'
         )}
       >
