@@ -336,7 +336,7 @@ export function buildInvoicePdfDocument(invoice: SaleInvoiceRecord, profile: Bus
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(6.5);
   let shipY = consY + 25;
-  if (invoice.customerGstin) {
+  if (docMeta.showOfficialTaxSummary && invoice.customerGstin) {
     doc.text(`GSTIN/UIN: ${invoice.customerGstin}`, leftX + 4, shipY);
     shipY += 7.2;
   }

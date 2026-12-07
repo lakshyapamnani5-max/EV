@@ -2286,7 +2286,7 @@ export function BillingPage() {
                       <div className="p-2 border-b border-black text-[11px]">
                         <div className="text-[10px] text-neutral-600">Consignee (Ship to)</div>
                         <div className="font-bold text-xs">{previewInvoice.customerName}</div>
-                        {previewInvoice.customerGstin && (
+                        {docMeta.showOfficialTaxSummary && previewInvoice.customerGstin && (
                           <div className="text-[10px] font-mono">
                             GSTIN/UIN: {previewInvoice.customerGstin}
                           </div>
@@ -2300,7 +2300,7 @@ export function BillingPage() {
                       <div className="p-2 text-[11px]">
                         <div className="text-[10px] text-neutral-600">Buyer (Bill to)</div>
                         <div className="font-bold text-xs">{previewInvoice.customerName}</div>
-                        {previewInvoice.customerGstin && (
+                        {docMeta.showOfficialTaxSummary && previewInvoice.customerGstin && (
                           <div className="text-[10px] font-mono">
                             GSTIN/UIN: {previewInvoice.customerGstin}
                           </div>
