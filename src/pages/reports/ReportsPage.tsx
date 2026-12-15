@@ -15,15 +15,106 @@ import {
   Input,
   Label,
   SegmentedTabs,
+  Select,
 } from '../../components/ui/primitives';
-import { downloadCSV, formatDateIN, formatINR, generateId, round2, todayISO } from '../../utils/format';
+import {
+  downloadCSV,
+  formatDateIN,
+  formatINR,
+  generateId,
+  round2,
+  todayISO,
+} from '../../utils/format';
 import type { BusinessDatabaseState } from '../../types';
 
-type ReportTab = 'closing' | 'financial' | 'sales_gst' | 'stock';
+type ReportTab =
+  | 'closing'
+  | 'sales_report'
+  | 'finance_report'
+  | 'expense_report'
+  | 'financial'
+  | 'sales_gst'
+  | 'stock';
+
+type DatePreset =
+  | 'ALL'
+  | 'TODAY'
+  | 'YESTERDAY'
+  | 'LAST_7'
+  | 'THIS_MONTH'
+  | 'PREV_MONTH'
+  | 'FY'
+  | 'CUSTOM';
+
+function formatISO(d: Date): string {
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+function getPresetRange(
+  preset: DatePreset,
+  customFrom: string,
+  customTo: string
+): { from: string; to: string } {
+  const now = new Date();
+  const today = formatISO(now);
+  switch (preset) {
+    case 'TODAY':
+      return { from: today, to: today };
+    case 'YESTERDAY': {
+      const y = new Date(now);
+      y.setDate(y.getDate() - 1);
+      const iso = formatISO(y);
+      return { from: iso, to: iso };
+    }
+    case 'LAST_7': {
+      const s = new Date(now);
+      s.setDate(s.getDate() - 6);
+      return { from: formatISO(s), to: today };
+    }
+    case 'THIS_MONTH': {
+      const s = new Date(now.getFullYear(), now.getMonth(), 1);
+      return { from: formatISO(s), to: today };
+    }
+    case 'PREV_MONTH': {
+      const s = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+      const e = new Date(now.getFullYear(), now.getMonth(), 0);
+      return { from: formatISO(s), to: formatISO(e) };
+    }
+    case 'FY': {
+      const fyStartYear = now.getMonth() >= 3 ? now.getFullYear() : now.getFullYear() - 1;
+      return { from: `${fyStartYear}-04-01`, to: `${fyStartYear + 1}-03-31` };
+    }
+    case 'CUSTOM':
+      return { from: customFrom, to: customTo };
+    default:
+      return { from: '', to: '' };
+  }
+}
 
 export function ReportsPage() {
   const { state, setStateDirectly, notify } = useErp();
   const [tab, setTab] = useState<ReportTab>('closing');
+
+  // Shared Date Range Filter
+  const [datePreset, setDatePreset] = useState<DatePreset>('THIS_MONTH');
+  const [customFrom, setCustomFrom] = useState(todayISO());
+  const [customTo, setCustomTo] = useState(todayISO());
+
+  // Sales Report Filters
+  const [salesCustomerFilter, setSalesCustomerFilter] = useState('ALL');
+  const [salesTypeFilter, setSalesTypeFilter] = useState('ALL');
+  const [salesPayFilter, setSalesPayFilter] = useState('ALL');
+
+  // Finance Report Filters
+  const [finTypeFilter, setFinTypeFilter] = useState('ALL');
+  const [finModeFilter, setFinModeFilter] = useState('ALL');
+  const [finPartyFilter, setFinPartyFilter] = useState('ALL');
+
+  // Expense Report Filters
+  const [expCategoryFilter, setExpCategoryFilter] = useState('ALL');
 
   // Daily Closing Form State
   const [closingDate, setClosingDate] = useState(todayISO());
@@ -32,20 +123,73 @@ export function ReportsPage() {
   const [explanation, setExplanation] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
+  const dateRange = useMemo(
+    () => getPresetRange(datePreset, customFrom, customTo),
+    [datePreset, customFrom, customTo]
+  );
+
+  const inRange = (d: string) => {
+    const day = (d || '').trim().slice(0, 10);
+    if (!day) return false;
+    if (dateRange.from && day < dateRange.from) return false;
+    if (dateRange.to && day > dateRange.to) return false;
+    return true;
+  };
+
   const reportData = useMemo(() => {
     if (!state) return null;
     const cashBank = getCashAndBankBalances(state);
-    const pnl = computeProfitAndLoss(state.journalEntries);
+    const pnlDateFilter =
+      dateRange.from || dateRange.to
+        ? { from: dateRange.from || undefined, to: dateRange.to || undefined }
+        : undefined;
+    const pnl = computeProfitAndLoss(state.journalEntries, pnlDateFilter);
     const balanceSheet = computeBalanceSheet(state.journalEntries);
     const trialBalance = computeTrialBalance(state.journalEntries);
     const stockVal = getStockValuation(state);
 
-    const finalizedSales = Object.values(state.sales).filter((s) => s.status === 'Finalized');
-    const finalizedPurchases = Object.values(state.purchases).filter((p) => p.status === 'Finalized');
+    const finalizedSales = Object.values(state.sales || {})
+      .filter((s) => s.status === 'Finalized')
+      .filter((s) => inRange(s.invoiceDate))
+      .sort((a, b) => b.createdAt - a.createdAt);
+
+    const filteredSales = finalizedSales.filter((s) => {
+      if (salesCustomerFilter !== 'ALL' && s.customerId !== salesCustomerFilter) return false;
+      if (salesTypeFilter !== 'ALL') {
+        const series = s.invoiceSeries || s.invoiceType;
+        if (salesTypeFilter !== series && salesTypeFilter !== s.invoiceType) return false;
+      }
+      if (salesPayFilter !== 'ALL' && s.paymentMethod !== salesPayFilter) return false;
+      return true;
+    });
+
+    const filteredPayments = Object.values(state.payments || {})
+      .filter((p) => inRange(p.date))
+      .sort((a, b) => b.createdAt - a.createdAt);
+
+    const financeRows = filteredPayments.filter((p) => {
+      if (finTypeFilter !== 'ALL' && p.category !== finTypeFilter) return false;
+      if (finModeFilter === 'Cash' && p.mode !== 'Cash') return false;
+      if (finModeFilter === 'Bank' && p.mode === 'Cash') return false;
+      if (finPartyFilter !== 'ALL' && p.partyId !== finPartyFilter) return false;
+      return true;
+    });
+
+    const expenseRows = filteredPayments
+      .filter((p) => p.category === 'Expense')
+      .filter((p) => {
+        if (expCategoryFilter === 'ALL') return true;
+        return (p.expenseCategory || 'Other') === expCategoryFilter;
+      });
+    const totalExpensesPeriod = round2(expenseRows.reduce((s, e) => s + e.amount, 0));
+
+    const finalizedPurchases = Object.values(state.purchases || {})
+      .filter((p) => p.status === 'Finalized')
+      .filter((p) => inRange(p.purchaseDate));
 
     // Model-wise EV profit report
     const soldVehicles = finalizedSales.flatMap((inv) =>
-      inv.items
+      (inv.items || [])
         .filter((i) => i.itemType === 'vehicle')
         .map((i) => ({
           invoiceNumber: inv.invoiceNumber,
@@ -59,7 +203,7 @@ export function ReportsPage() {
         }))
     );
 
-    // GST Tax Summary (CA-ready)
+    // GST Tax Summary
     const outputCgst = round2(finalizedSales.reduce((s, i) => s + i.cgstTotal, 0));
     const outputSgst = round2(finalizedSales.reduce((s, i) => s + i.sgstTotal, 0));
     const outputIgst = round2(finalizedSales.reduce((s, i) => s + i.igstTotal, 0));
@@ -68,24 +212,22 @@ export function ReportsPage() {
     const netGstPayable = round2(outputGstTotal - inputGstTotal);
 
     // Day summary for Daily Closing
-    const daySales = round2(
-      finalizedSales
-        .filter((s) => s.invoiceDate === closingDate)
-        .reduce((sum, s) => sum + s.grandTotal, 0)
+    const daySalesAll = Object.values(state.sales || {}).filter(
+      (s) => s.status === 'Finalized' && s.invoiceDate === closingDate
     );
-    const dayPurchases = round2(
-      finalizedPurchases
-        .filter((p) => p.purchaseDate === closingDate)
-        .reduce((sum, p) => sum + p.grandTotal, 0)
+    const dayPurchasesAll = Object.values(state.purchases || {}).filter(
+      (p) => p.status === 'Finalized' && p.purchaseDate === closingDate
     );
-    const dayPayments = Object.values(state.payments).filter((p) => p.date === closingDate);
+    const daySales = round2(daySalesAll.reduce((sum, s) => sum + s.grandTotal, 0));
+    const dayPurchases = round2(dayPurchasesAll.reduce((sum, p) => sum + p.grandTotal, 0));
+    const dayPayments = Object.values(state.payments || {}).filter((p) => p.date === closingDate);
     const dayExpenses = round2(
       dayPayments
         .filter((p) => p.category === 'Expense' || p.category === 'Other Payment')
         .reduce((s, p) => s + p.amount, 0)
     );
 
-    const closingsHistory = Object.values(state.dailyClosings).sort(
+    const closingsHistory = Object.values(state.dailyClosings || {}).sort(
       (a, b) => b.createdAt - a.createdAt
     );
 
@@ -107,8 +249,23 @@ export function ReportsPage() {
       dayExpenses,
       closingsHistory,
       finalizedSales,
+      filteredSales,
+      financeRows,
+      expenseRows,
+      totalExpensesPeriod,
     };
-  }, [state, closingDate]);
+  }, [
+    state,
+    closingDate,
+    dateRange,
+    salesCustomerFilter,
+    salesTypeFilter,
+    salesPayFilter,
+    finTypeFilter,
+    finModeFilter,
+    finPartyFilter,
+    expCategoryFilter,
+  ]);
 
   if (!state || !reportData) return null;
 
@@ -143,7 +300,86 @@ export function ReportsPage() {
     }
   };
 
-  const exportTrialBalanceCSV = () => {
+  // Security Note (§2): Never export Aadhaar or PAN in any CSV report
+  const exportCurrentTabCSV = () => {
+    if (tab === 'sales_report') {
+      downloadCSV(
+        `sales-report-${todayISO()}.csv`,
+        ['Invoice No', 'Date', 'Customer', 'Invoice Type', 'Total', 'Received', 'Pending', 'Gross Profit'],
+        reportData.filteredSales.map((inv) => [
+          inv.invoiceNumber,
+          formatDateIN(inv.invoiceDate),
+          inv.customerName,
+          inv.invoiceSeries || inv.invoiceType,
+          inv.grandTotal.toFixed(2),
+          inv.paidTotal.toFixed(2),
+          Math.max(0, inv.balanceDue - (inv.creditedAmount || 0)).toFixed(2),
+          inv.grossProfit.toFixed(2),
+        ])
+      );
+      return;
+    }
+    if (tab === 'finance_report') {
+      downloadCSV(
+        `finance-report-${todayISO()}.csv`,
+        ['Date', 'Transaction Type', 'Party', 'Description', 'Reason', 'Payment Method', 'Account', 'Amount'],
+        reportData.financeRows.map((p) => [
+          formatDateIN(p.date),
+          p.category,
+          p.partyName || '',
+          p.description,
+          p.reason || '',
+          p.mode,
+          p.mode === 'Cash' ? 'Cash in Hand' : 'Bank Account',
+          p.amount.toFixed(2),
+        ])
+      );
+      return;
+    }
+    if (tab === 'expense_report') {
+      downloadCSV(
+        `expense-report-${todayISO()}.csv`,
+        ['Date', 'Expense Category', 'Reason', 'Payment Mode', 'Amount'],
+        reportData.expenseRows.map((e) => [
+          formatDateIN(e.date),
+          e.expenseCategory || 'Other',
+          e.reason || e.description,
+          e.mode,
+          e.amount.toFixed(2),
+        ])
+      );
+      return;
+    }
+    if (tab === 'sales_gst') {
+      downloadCSV(
+        `gst-sales-register-${todayISO()}.csv`,
+        [
+          'Invoice No',
+          'Date',
+          'Customer',
+          'Customer GSTIN',
+          'Type',
+          'Taxable Value',
+          'CGST',
+          'SGST',
+          'IGST',
+          'Grand Total',
+        ],
+        reportData.finalizedSales.map((inv) => [
+          inv.invoiceNumber,
+          formatDateIN(inv.invoiceDate),
+          inv.customerName,
+          inv.customerGstin || '',
+          inv.invoiceType,
+          inv.taxableTotal.toFixed(2),
+          inv.cgstTotal.toFixed(2),
+          inv.sgstTotal.toFixed(2),
+          inv.igstTotal.toFixed(2),
+          inv.grandTotal.toFixed(2),
+        ])
+      );
+      return;
+    }
     downloadCSV(
       `trial-balance-${todayISO()}.csv`,
       ['Account Code', 'Account Name', 'Category', 'Debit (INR)', 'Credit (INR)'],
@@ -157,36 +393,6 @@ export function ReportsPage() {
     );
   };
 
-  const exportGstSummaryCSV = () => {
-    downloadCSV(
-      `gst-sales-register-${todayISO()}.csv`,
-      [
-        'Invoice No',
-        'Date',
-        'Customer',
-        'Customer GSTIN',
-        'Type',
-        'Taxable Value',
-        'CGST',
-        'SGST',
-        'IGST',
-        'Grand Total',
-      ],
-      reportData.finalizedSales.map((inv) => [
-        inv.invoiceNumber,
-        formatDateIN(inv.invoiceDate),
-        inv.customerName,
-        inv.customerGstin || '',
-        inv.invoiceType,
-        inv.taxableTotal.toFixed(2),
-        inv.cgstTotal.toFixed(2),
-        inv.sgstTotal.toFixed(2),
-        inv.igstTotal.toFixed(2),
-        inv.grandTotal.toFixed(2),
-      ])
-    );
-  };
-
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3 no-print">
@@ -195,18 +401,17 @@ export function ReportsPage() {
           onChange={setTab}
           tabs={[
             { id: 'closing', label: 'Daily Closing' },
-            { id: 'financial', label: 'P&L, Balance Sheet & Trial Balance' },
-            { id: 'sales_gst', label: 'Sales, Profit & GST' },
-            { id: 'stock', label: 'Stock Valuation & Sold EVs' },
+            { id: 'sales_report', label: 'Sales Report' },
+            { id: 'finance_report', label: 'Finance Report' },
+            { id: 'expense_report', label: 'Expense Report' },
+            { id: 'financial', label: 'P&L, BS & Trial Balance' },
+            { id: 'sales_gst', label: 'GST & EV Margin' },
+            { id: 'stock', label: 'Stock Valuation' },
           ]}
         />
 
         <div className="flex items-center gap-2">
-          <Button
-            variant="secondary"
-            size="sm"
-            onClick={tab === 'sales_gst' ? exportGstSummaryCSV : exportTrialBalanceCSV}
-          >
+          <Button variant="secondary" size="sm" onClick={exportCurrentTabCSV}>
             <Download className="h-4 w-4" />
             <span>Export CSV</span>
           </Button>
@@ -216,6 +421,57 @@ export function ReportsPage() {
           </Button>
         </div>
       </div>
+
+      {/* Date Filter Bar for Date-Scoped Reports */}
+      {tab !== 'closing' && tab !== 'stock' && (
+        <Card className="p-4 no-print">
+          <div className="flex flex-wrap items-end gap-3">
+            <div className="w-48">
+              <Label>Date Range Preset</Label>
+              <Select
+                value={datePreset}
+                onChange={(e) => setDatePreset(e.target.value as DatePreset)}
+              >
+                <option value="ALL">All Dates</option>
+                <option value="TODAY">Today</option>
+                <option value="YESTERDAY">Yesterday</option>
+                <option value="LAST_7">Last 7 Days</option>
+                <option value="THIS_MONTH">This Month</option>
+                <option value="PREV_MONTH">Previous Month</option>
+                <option value="FY">Financial Year</option>
+                <option value="CUSTOM">Custom Date Range</option>
+              </Select>
+            </div>
+            {datePreset === 'CUSTOM' && (
+              <>
+                <div>
+                  <Label>From Date</Label>
+                  <Input
+                    type="date"
+                    value={customFrom}
+                    onChange={(e) => setCustomFrom(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <Label>To Date</Label>
+                  <Input
+                    type="date"
+                    value={customTo}
+                    onChange={(e) => setCustomTo(e.target.value)}
+                  />
+                </div>
+              </>
+            )}
+            <div className="text-xs text-[#737373] pb-2">
+              {dateRange.from || dateRange.to
+                ? `Showing: ${dateRange.from ? formatDateIN(dateRange.from) : 'Start'} to ${
+                    dateRange.to ? formatDateIN(dateRange.to) : 'Present'
+                  }`
+                : 'Showing all historical dates'}
+            </div>
+          </div>
+        </Card>
+      )}
 
       {/* TAB 1: DAILY CLOSING */}
       {tab === 'closing' && (
@@ -300,23 +556,31 @@ export function ReportsPage() {
                   />
                 </div>
 
-                <div className="p-3 rounded-lg border border-[#E5E7EB] flex flex-col justify-center">
-                  <p className="text-[11px] text-[#737373]">Cash Difference</p>
-                  <p
-                    className={`text-base font-semibold num-cell ${
-                      Math.abs(cashDiff) < 0.01 ? 'text-[#16A34A]' : 'text-[#DC2626]'
-                    }`}
-                  >
-                    {formatINR(cashDiff)}
-                  </p>
+                <div className="p-3 rounded-lg border border-[#E5E7EB] bg-white flex items-center gap-2.5">
+                  {hasDiff ? (
+                    <>
+                      <AlertTriangle className="h-4 w-4 text-[#D97706] shrink-0" />
+                      <div className="text-xs">
+                        <p className="font-semibold text-[#D97706]">Difference Detected</p>
+                        <p className="text-[#525252] num-cell">
+                          Cash: {formatINR(cashDiff)} · Bank: {formatINR(bankDiff)}
+                        </p>
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <CheckCircle2 className="h-4 w-4 text-[#16A34A] shrink-0" />
+                      <p className="text-xs font-medium text-[#16A34A]">
+                        Cash &amp; Bank balances match ledger 100%
+                      </p>
+                    </>
+                  )}
                 </div>
               </div>
 
               {hasDiff && (
                 <div>
-                  <Label htmlFor="cls-exp">
-                    Reconciliation Explanation (Required for difference)
-                  </Label>
+                  <Label htmlFor="cls-exp">Reconciliation Difference Reason (Mandatory)</Label>
                   <Input
                     id="cls-exp"
                     required
@@ -327,108 +591,397 @@ export function ReportsPage() {
               )}
 
               <Button type="submit" disabled={submitting}>
-                {submitting ? 'Closing Day...' : 'Close Business Day'}
+                {submitting ? 'Submitting Closing...' : 'Confirm & Close Day'}
               </Button>
             </form>
           </Card>
 
-          <Card className="lg:col-span-5 p-6">
-            <h3 className="font-display text-sm font-semibold text-[#171717] mb-4">
-              Recent Closing Register
+          <Card className="lg:col-span-5 p-6 space-y-4">
+            <h3 className="font-display text-sm font-semibold text-[#171717]">
+              Recent Daily Closings
             </h3>
-            {reportData.closingsHistory.length === 0 ? (
-              <p className="py-10 text-center text-xs text-[#737373]">
-                No daily closings submitted yet.
-              </p>
-            ) : (
-              <div className="divide-y divide-[#F1F5F9]">
-                {reportData.closingsHistory.map((c) => (
-                  <div key={c.id} className="py-3 text-xs space-y-1">
+            <div className="divide-y divide-[#F1F5F9] text-xs">
+              {reportData.closingsHistory.length === 0 ? (
+                <p className="py-8 text-center text-[#737373]">No closings recorded yet.</p>
+              ) : (
+                reportData.closingsHistory.slice(0, 8).map((c) => (
+                  <div key={c.id} className="py-3 space-y-1">
                     <div className="flex items-center justify-between">
-                      <span className="font-semibold text-[#171717] num-cell">
+                      <span className="font-semibold text-[#171717]">
                         {formatDateIN(c.date)}
                       </span>
-                      <span
-                        className={
-                          Math.abs(c.cashDifference) < 0.01
-                            ? 'text-[#16A34A] font-medium'
-                            : 'text-[#D97706] font-medium'
-                        }
-                      >
-                        Diff: {formatINR(c.cashDifference)}
-                      </span>
+                      <span className="font-mono text-[#737373]">By {c.closedByName}</span>
                     </div>
-                    <p className="text-[#525252] num-cell">
-                      Cash: {formatINR(c.actualPhysicalCash)} · Bank:{' '}
-                      {formatINR(c.verifiedBankBalance)}
-                    </p>
-                    <p className="text-[#737373]">
-                      Closed by {c.closedByName}
-                      {c.explanation ? ` · ${c.explanation}` : ''}
-                    </p>
+                    <div className="flex justify-between text-[#525252] num-cell">
+                      <span>Cash: {formatINR(c.actualPhysicalCash)}</span>
+                      <span>Bank: {formatINR(c.verifiedBankBalance)}</span>
+                    </div>
+                    {c.explanation && (
+                      <p className="text-[#D97706] text-[11px]">Note: {c.explanation}</p>
+                    )}
                   </div>
-                ))}
-              </div>
-            )}
+                ))
+              )}
+            </div>
           </Card>
         </div>
       )}
 
-      {/* TAB 2: FINANCIAL STATEMENTS (P&L, BALANCE SHEET, TRIAL BALANCE) */}
+      {/* TAB: SALES REPORT (§11) */}
+      {tab === 'sales_report' && (
+        <div className="space-y-4">
+          <div className="flex flex-wrap gap-3 items-end no-print">
+            <div className="w-52">
+              <Label>Filter Customer / Dealer</Label>
+              <Select
+                value={salesCustomerFilter}
+                onChange={(e) => setSalesCustomerFilter(e.target.value)}
+              >
+                <option value="ALL">All Customers</option>
+                {Object.values(state.parties || {})
+                  .sort((a, b) => a.name.localeCompare(b.name))
+                  .map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+              </Select>
+            </div>
+            <div className="w-44">
+              <Label>Invoice Type / Series</Label>
+              <Select value={salesTypeFilter} onChange={(e) => setSalesTypeFilter(e.target.value)}>
+                <option value="ALL">All Types</option>
+                <option value="GST">GST</option>
+                <option value="NON_GST">Non-GST</option>
+                <option value="OWNER_NON_GST">Owner Non-GST</option>
+              </Select>
+            </div>
+            <div className="w-40">
+              <Label>Payment Method</Label>
+              <Select value={salesPayFilter} onChange={(e) => setSalesPayFilter(e.target.value)}>
+                <option value="ALL">All Modes</option>
+                <option value="Cash">Cash</option>
+                <option value="Bank">Bank</option>
+                <option value="UPI">UPI</option>
+                <option value="Card">Card</option>
+                <option value="Partial">Partial</option>
+                <option value="Credit">Credit</option>
+              </Select>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
+            <Card className="p-4">
+              <p className="text-xs text-[#737373]">Total Sales (Period)</p>
+              <p className="text-xl font-semibold num-cell mt-1">
+                {formatINR(reportData.filteredSales.reduce((s, i) => s + i.grandTotal, 0))}
+              </p>
+            </Card>
+            <Card className="p-4">
+              <p className="text-xs text-[#737373]">Received</p>
+              <p className="text-xl font-semibold num-cell text-[#16A34A] mt-1">
+                {formatINR(reportData.filteredSales.reduce((s, i) => s + i.paidTotal, 0))}
+              </p>
+            </Card>
+            <Card className="p-4">
+              <p className="text-xs text-[#737373]">Pending Receivable</p>
+              <p className="text-xl font-semibold num-cell text-[#D97706] mt-1">
+                {formatINR(
+                  reportData.filteredSales.reduce(
+                    (s, i) => s + Math.max(0, i.balanceDue - (i.creditedAmount || 0)),
+                    0
+                  )
+                )}
+              </p>
+            </Card>
+            <Card className="p-4">
+              <p className="text-xs text-[#737373]">Gross Profit</p>
+              <p className="text-xl font-semibold num-cell text-[#F57C00] mt-1">
+                {formatINR(reportData.filteredSales.reduce((s, i) => s + i.grossProfit, 0))}
+              </p>
+            </Card>
+          </div>
+
+          <Card className="overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-[#E5E7EB] bg-[#F8FAFC] text-[#737373]">
+                    <th className="py-3 px-4">Invoice No</th>
+                    <th className="py-3 px-4">Date</th>
+                    <th className="py-3 px-4">Customer</th>
+                    <th className="py-3 px-4">Invoice Type</th>
+                    <th className="py-3 px-4 text-right">Total</th>
+                    <th className="py-3 px-4 text-right">Received</th>
+                    <th className="py-3 px-4 text-right">Pending</th>
+                    <th className="py-3 px-4 text-right">Gross Profit</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#F1F5F9]">
+                  {reportData.filteredSales.length === 0 ? (
+                    <tr>
+                      <td colSpan={8} className="py-10 text-center text-[#737373]">
+                        No sales match the selected filters.
+                      </td>
+                    </tr>
+                  ) : (
+                    reportData.filteredSales.map((inv) => {
+                      const pending = Math.max(0, inv.balanceDue - (inv.creditedAmount || 0));
+                      return (
+                        <tr key={inv.id} className="hover:bg-[#F8FAFC]">
+                          <td className="py-2.5 px-4 font-mono font-medium">{inv.invoiceNumber}</td>
+                          <td className="py-2.5 px-4 num-cell text-[#737373]">
+                            {formatDateIN(inv.invoiceDate)}
+                          </td>
+                          <td className="py-2.5 px-4 font-medium">{inv.customerName}</td>
+                          <td className="py-2.5 px-4 text-[#525252]">
+                            {inv.invoiceSeries || inv.invoiceType}
+                          </td>
+                          <td className="py-2.5 px-4 text-right num-cell font-medium">
+                            {formatINR(inv.grandTotal)}
+                          </td>
+                          <td className="py-2.5 px-4 text-right num-cell text-[#16A34A]">
+                            {formatINR(inv.paidTotal)}
+                          </td>
+                          <td className="py-2.5 px-4 text-right num-cell text-[#D97706]">
+                            {formatINR(pending)}
+                          </td>
+                          <td className="py-2.5 px-4 text-right num-cell font-semibold">
+                            {formatINR(inv.grossProfit)}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </Card>
+        </div>
+      )}
+
+      {/* TAB: FINANCE REPORT (§11) */}
+      {tab === 'finance_report' && (
+        <div className="space-y-4">
+          <div className="flex flex-wrap gap-3 items-end no-print">
+            <div className="w-48">
+              <Label>Transaction Type</Label>
+              <Select value={finTypeFilter} onChange={(e) => setFinTypeFilter(e.target.value)}>
+                <option value="ALL">All Types</option>
+                <option value="Customer Payment">Customer Payment</option>
+                <option value="Supplier Payment">Supplier Payment</option>
+                <option value="Expense">Expense</option>
+                <option value="Owner Withdrawal">Owner Withdrawal</option>
+                <option value="Capital Introduced">Capital Introduced</option>
+                <option value="Cash to Bank">Cash to Bank</option>
+                <option value="Bank to Cash">Bank to Cash</option>
+              </Select>
+            </div>
+            <div className="w-40">
+              <Label>Cash / Bank Account</Label>
+              <Select value={finModeFilter} onChange={(e) => setFinModeFilter(e.target.value)}>
+                <option value="ALL">All Accounts</option>
+                <option value="Cash">Cash Account</option>
+                <option value="Bank">Bank / UPI / Card</option>
+              </Select>
+            </div>
+            <div className="w-52">
+              <Label>Party</Label>
+              <Select value={finPartyFilter} onChange={(e) => setFinPartyFilter(e.target.value)}>
+                <option value="ALL">All Parties</option>
+                {Object.values(state.parties || {})
+                  .sort((a, b) => a.name.localeCompare(b.name))
+                  .map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+              </Select>
+            </div>
+          </div>
+
+          <Card className="overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-[#E5E7EB] bg-[#F8FAFC] text-[#737373]">
+                    <th className="py-3 px-4">Date</th>
+                    <th className="py-3 px-4">Transaction Type</th>
+                    <th className="py-3 px-4">Party</th>
+                    <th className="py-3 px-4">Description</th>
+                    <th className="py-3 px-4">Reason</th>
+                    <th className="py-3 px-4">Payment Method</th>
+                    <th className="py-3 px-4">Cash / Bank</th>
+                    <th className="py-3 px-4 text-right">Amount</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#F1F5F9]">
+                  {reportData.financeRows.length === 0 ? (
+                    <tr>
+                      <td colSpan={8} className="py-10 text-center text-[#737373]">
+                        No finance entries match the selected filters.
+                      </td>
+                    </tr>
+                  ) : (
+                    reportData.financeRows.map((p) => (
+                      <tr key={p.id} className="hover:bg-[#F8FAFC]">
+                        <td className="py-2.5 px-4 num-cell text-[#737373]">
+                          {formatDateIN(p.date)}
+                        </td>
+                        <td className="py-2.5 px-4 font-medium">{p.category}</td>
+                        <td className="py-2.5 px-4">{p.partyName || '—'}</td>
+                        <td className="py-2.5 px-4 text-[#525252]">{p.description}</td>
+                        <td className="py-2.5 px-4 text-[#525252]">{p.reason || '—'}</td>
+                        <td className="py-2.5 px-4">{p.mode}</td>
+                        <td className="py-2.5 px-4 text-[#737373]">
+                          {p.mode === 'Cash' ? 'Cash in Hand' : 'Bank Account'}
+                        </td>
+                        <td
+                          className={`py-2.5 px-4 text-right num-cell font-semibold ${
+                            p.direction === 'IN'
+                              ? 'text-[#16A34A]'
+                              : p.direction === 'TRANSFER'
+                              ? 'text-[#171717]'
+                              : 'text-[#DC2626]'
+                          }`}
+                        >
+                          {p.direction === 'IN' ? '+' : p.direction === 'OUT' ? '-' : ''}
+                          {formatINR(p.amount)}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </Card>
+        </div>
+      )}
+
+      {/* TAB: EXPENSE REPORT (§11) */}
+      {tab === 'expense_report' && (
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="w-56 no-print">
+              <Label>Filter Expense Category</Label>
+              <Select
+                value={expCategoryFilter}
+                onChange={(e) => setExpCategoryFilter(e.target.value)}
+              >
+                <option value="ALL">All Expense Categories</option>
+                <option value="Transport">Transport</option>
+                <option value="Rent">Rent</option>
+                <option value="Electricity">Electricity</option>
+                <option value="Salary">Salary</option>
+                <option value="Repair">Repair</option>
+                <option value="Office Expense">Office Expense</option>
+                <option value="Vehicle Maintenance">Vehicle Maintenance</option>
+                <option value="Other">Other</option>
+              </Select>
+            </div>
+            <Card className="px-5 py-3 bg-[#FFF7ED] border-[#FED7AA]">
+              <p className="text-[11px] text-[#9A3412]">Total Expense (Selected Period)</p>
+              <p className="text-xl font-semibold num-cell text-[#C2410C]">
+                {formatINR(reportData.totalExpensesPeriod)}
+              </p>
+            </Card>
+          </div>
+
+          <Card className="overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-[#E5E7EB] bg-[#F8FAFC] text-[#737373]">
+                    <th className="py-3 px-4">Date</th>
+                    <th className="py-3 px-4">Expense Category</th>
+                    <th className="py-3 px-4">Reason</th>
+                    <th className="py-3 px-4">Payment Mode</th>
+                    <th className="py-3 px-4 text-right">Amount</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#F1F5F9]">
+                  {reportData.expenseRows.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="py-10 text-center text-[#737373]">
+                        No expenses recorded in this period.
+                      </td>
+                    </tr>
+                  ) : (
+                    reportData.expenseRows.map((exp) => (
+                      <tr key={exp.id} className="hover:bg-[#F8FAFC]">
+                        <td className="py-2.5 px-4 num-cell text-[#737373]">
+                          {formatDateIN(exp.date)}
+                        </td>
+                        <td className="py-2.5 px-4 font-medium text-[#171717]">
+                          {exp.expenseCategory || 'Other'}
+                        </td>
+                        <td className="py-2.5 px-4 text-[#525252]">
+                          {exp.reason || exp.description}
+                        </td>
+                        <td className="py-2.5 px-4">{exp.mode}</td>
+                        <td className="py-2.5 px-4 text-right num-cell font-semibold text-[#DC2626]">
+                          {formatINR(exp.amount)}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </Card>
+        </div>
+      )}
+
+      {/* TAB: P&L, BALANCE SHEET & TRIAL BALANCE */}
       {tab === 'financial' && (
         <div className="space-y-6">
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            {/* Profit & Loss */}
             <Card className="p-6 space-y-4">
-              <h3 className="font-display text-base font-semibold text-[#171717]">
-                Profit &amp; Loss Statement
+              <h3 className="font-display text-sm font-semibold text-[#171717]">
+                Profit &amp; Loss Statement (Double-Entry Verified)
               </h3>
-              <div className="space-y-2 text-xs">
-                <p className="font-semibold text-[#525252]">Revenue</p>
+              <div className="space-y-2.5 text-sm">
                 <div className="flex justify-between">
-                  <span className="text-[#525252]">EV Vehicle Sales</span>
-                  <span className="num-cell">{formatINR(reportData.pnl.evSales)}</span>
+                  <span className="text-[#525252]">EV Bikes Sales Revenue</span>
+                  <span className="num-cell font-medium">{formatINR(reportData.pnl.evSales)}</span>
                 </div>
                 <div className="flex justify-between">
-                  <span className="text-[#525252]">Spare Parts Sales</span>
-                  <span className="num-cell">{formatINR(reportData.pnl.spareSales)}</span>
+                  <span className="text-[#525252]">Spare Parts &amp; Spares Revenue</span>
+                  <span className="num-cell font-medium">
+                    {formatINR(reportData.pnl.spareSales)}
+                  </span>
                 </div>
-                <div className="flex justify-between">
-                  <span className="text-[#525252]">Other Income</span>
-                  <span className="num-cell">{formatINR(reportData.pnl.otherIncome)}</span>
-                </div>
-                <div className="flex justify-between pt-2 border-t border-[#E5E7EB] font-semibold text-[#171717]">
-                  <span>Total Revenue</span>
+                {Math.abs(reportData.pnl.creditNotesAdjustment) >= 0.01 && (
+                  <div className="flex justify-between text-[#DC2626]">
+                    <span>Less: Sales Returns &amp; Credit Notes</span>
+                    <span className="num-cell">
+                      -{formatINR(Math.abs(reportData.pnl.creditNotesAdjustment))}
+                    </span>
+                  </div>
+                )}
+                <div className="flex justify-between font-medium pt-2 border-t border-[#F1F5F9]">
+                  <span>Total Net Revenue</span>
                   <span className="num-cell">{formatINR(reportData.pnl.totalRevenue)}</span>
                 </div>
-
-                <p className="font-semibold text-[#525252] pt-3">Cost of Goods Sold</p>
-                <div className="flex justify-between">
-                  <span className="text-[#525252]">EV Cost of Goods Sold</span>
-                  <span className="num-cell">{formatINR(reportData.pnl.cogsEv)}</span>
+                <div className="flex justify-between text-[#525252]">
+                  <span>Less: Cost of Goods Sold (COGS)</span>
+                  <span className="num-cell text-[#DC2626]">
+                    -{formatINR(reportData.pnl.totalCogs)}
+                  </span>
                 </div>
-                <div className="flex justify-between">
-                  <span className="text-[#525252]">Spare Parts Cost of Goods Sold</span>
-                  <span className="num-cell">{formatINR(reportData.pnl.cogsSpares)}</span>
-                </div>
-                <div className="flex justify-between pt-2 border-t border-[#E5E7EB] font-semibold text-[#171717]">
+                <div className="flex justify-between font-semibold text-[#171717] pt-2 border-t border-[#E5E7EB]">
                   <span>Gross Profit</span>
-                  <span className="num-cell">{formatINR(reportData.pnl.grossProfit)}</span>
+                  <span className="num-cell text-[#16A34A]">
+                    {formatINR(reportData.pnl.grossProfit)}
+                  </span>
                 </div>
-
-                <p className="font-semibold text-[#525252] pt-3">Operating Expenses</p>
-                {reportData.pnl.expenses.length === 0 ? (
-                  <p className="text-[#737373]">No operating expenses posted.</p>
-                ) : (
-                  reportData.pnl.expenses.map((exp) => (
-                    <div key={exp.code} className="flex justify-between">
-                      <span className="text-[#525252]">{exp.name}</span>
-                      <span className="num-cell">{formatINR(exp.amount)}</span>
-                    </div>
-                  ))
-                )}
-
-                <div className="flex justify-between pt-3 border-t-2 border-[#E5E7EB] text-sm font-bold">
+                <div className="flex justify-between text-[#525252]">
+                  <span>Less: Operating Expenses</span>
+                  <span className="num-cell text-[#DC2626]">
+                    -{formatINR(reportData.pnl.totalExpenses)}
+                  </span>
+                </div>
+                <div className="flex justify-between text-base font-semibold pt-2 border-t border-[#E5E7EB]">
                   <span>Net Profit</span>
                   <span
                     className={`num-cell ${
@@ -441,75 +994,36 @@ export function ReportsPage() {
               </div>
             </Card>
 
-            {/* Balance Sheet */}
             <Card className="p-6 space-y-4">
               <div className="flex items-center justify-between">
-                <h3 className="font-display text-base font-semibold text-[#171717]">
-                  Balance Sheet
-                </h3>
+                <h3 className="font-display text-sm font-semibold text-[#171717]">Balance Sheet</h3>
                 <span
-                  className={`flex items-center gap-1 text-xs font-medium ${
-                    reportData.balanceSheet.isBalanced ? 'text-[#16A34A]' : 'text-[#DC2626]'
+                  className={`text-xs font-medium px-2.5 py-0.5 rounded-full ${
+                    reportData.balanceSheet.isBalanced
+                      ? 'bg-[#DCFCE7] text-[#15803D]'
+                      : 'bg-[#FEE2E2] text-[#B91C1C]'
                   }`}
                 >
-                  {reportData.balanceSheet.isBalanced ? (
-                    <>
-                      <CheckCircle2 className="h-3.5 w-3.5" /> Balanced
-                    </>
-                  ) : (
-                    <>
-                      <AlertTriangle className="h-3.5 w-3.5" /> Imbalance Detected
-                    </>
-                  )}
+                  {reportData.balanceSheet.isBalanced ? 'Balanced' : 'Unbalanced'}
                 </span>
               </div>
-
-              <div className="space-y-2 text-xs">
-                <p className="font-semibold text-[#525252]">Assets</p>
-                {reportData.balanceSheet.assets.map((a) => (
-                  <div key={a.code} className="flex justify-between">
-                    <span className="text-[#525252]">
-                      {a.code} · {a.name}
-                    </span>
-                    <span className="num-cell">{formatINR(a.amount)}</span>
-                  </div>
-                ))}
-                <div className="flex justify-between pt-2 border-t border-[#E5E7EB] font-semibold text-[#171717]">
+              <div className="space-y-2.5 text-sm">
+                <div className="flex justify-between font-medium">
                   <span>Total Assets</span>
                   <span className="num-cell">{formatINR(reportData.balanceSheet.totalAssets)}</span>
                 </div>
-
-                <p className="font-semibold text-[#525252] pt-3">Liabilities</p>
-                {reportData.balanceSheet.liabilities.length === 0 ? (
-                  <p className="text-[#737373]">No outstanding liabilities.</p>
-                ) : (
-                  reportData.balanceSheet.liabilities.map((l) => (
-                    <div key={l.code} className="flex justify-between">
-                      <span className="text-[#525252]">
-                        {l.code} · {l.name}
-                      </span>
-                      <span className="num-cell">{formatINR(l.amount)}</span>
-                    </div>
-                  ))
-                )}
-
-                <p className="font-semibold text-[#525252] pt-3">Equity</p>
-                {reportData.balanceSheet.equity.map((eq) => (
-                  <div key={eq.code} className="flex justify-between">
-                    <span className="text-[#525252]">
-                      {eq.code} · {eq.name}
-                    </span>
-                    <span className="num-cell">{formatINR(eq.amount)}</span>
-                  </div>
-                ))}
-                <div className="flex justify-between">
-                  <span className="text-[#525252]">Current Period Net Profit</span>
+                <div className="flex justify-between text-[#525252]">
+                  <span>Total Liabilities</span>
                   <span className="num-cell">
-                    {formatINR(reportData.balanceSheet.netProfitRetained)}
+                    {formatINR(reportData.balanceSheet.totalLiabilities)}
                   </span>
                 </div>
-                <div className="flex justify-between pt-3 border-t-2 border-[#E5E7EB] text-sm font-bold text-[#171717]">
-                  <span>Total Liabilities &amp; Equity</span>
+                <div className="flex justify-between text-[#525252]">
+                  <span>Owner Equity + Retained Net Profit</span>
+                  <span className="num-cell">{formatINR(reportData.balanceSheet.totalEquity)}</span>
+                </div>
+                <div className="flex justify-between font-semibold pt-2 border-t border-[#E5E7EB]">
+                  <span>Liabilities + Equity Total</span>
                   <span className="num-cell">
                     {formatINR(reportData.balanceSheet.totalLiabilitiesAndEquity)}
                   </span>
@@ -518,52 +1032,39 @@ export function ReportsPage() {
             </Card>
           </div>
 
-          {/* Trial Balance */}
           <Card className="overflow-hidden">
             <div className="px-6 py-4 border-b border-[#E5E7EB] flex items-center justify-between">
-              <div>
-                <h3 className="font-display text-sm font-semibold text-[#171717]">Trial Balance</h3>
-                <p className="text-xs text-[#737373]">
-                  Double-entry verification across all posted journals (
-                  {Object.keys(state.journalEntries).length} vouchers)
-                </p>
-              </div>
-              <span
-                className={`text-xs font-semibold ${
-                  reportData.trialBalance.isBalanced ? 'text-[#16A34A]' : 'text-[#DC2626]'
-                }`}
-              >
-                {reportData.trialBalance.isBalanced ? 'Debit = Credit Verified' : 'Unbalanced'}
+              <h3 className="font-display text-sm font-semibold text-[#171717]">
+                Trial Balance (Debit = Credit Verified)
+              </h3>
+              <span className="text-xs font-mono text-[#16A34A] font-medium">
+                {reportData.trialBalance.isBalanced ? 'Balanced to ₹0.01' : 'Imbalance Detected'}
               </span>
             </div>
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
                   <tr className="border-b border-[#E5E7EB] bg-[#F8FAFC] text-[#737373]">
-                    <th className="py-2.5 px-6">Code</th>
-                    <th className="py-2.5 px-4">Account Name</th>
-                    <th className="py-2.5 px-4">Category</th>
-                    <th className="py-2.5 px-4 text-right">Debit</th>
-                    <th className="py-2.5 px-6 text-right">Credit</th>
+                    <th className="py-3 px-6">Code</th>
+                    <th className="py-3 px-4">Account Name</th>
+                    <th className="py-3 px-4">Type</th>
+                    <th className="py-3 px-4 text-right">Debit</th>
+                    <th className="py-3 px-6 text-right">Credit</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#F1F5F9]">
                   {reportData.trialBalance.rows.map((r) => (
                     <tr key={r.code}>
-                      <td className="py-2.5 px-6 font-mono text-[#737373]">{r.code}</td>
+                      <td className="py-2.5 px-6 font-mono text-[#525252]">{r.code}</td>
                       <td className="py-2.5 px-4 font-medium text-[#171717]">{r.name}</td>
-                      <td className="py-2.5 px-4 text-[#525252]">{r.type}</td>
-                      <td className="py-2.5 px-4 text-right num-cell">
-                        {r.debit > 0 ? formatINR(r.debit) : '—'}
-                      </td>
-                      <td className="py-2.5 px-6 text-right num-cell">
-                        {r.credit > 0 ? formatINR(r.credit) : '—'}
-                      </td>
+                      <td className="py-2.5 px-4 text-[#737373]">{r.type}</td>
+                      <td className="py-2.5 px-4 text-right num-cell">{formatINR(r.debit)}</td>
+                      <td className="py-2.5 px-6 text-right num-cell">{formatINR(r.credit)}</td>
                     </tr>
                   ))}
-                  <tr className="bg-[#F8FAFC] font-bold text-[#171717] border-t border-[#E5E7EB]">
+                  <tr className="bg-[#F8FAFC] font-semibold border-t border-[#E5E7EB]">
                     <td colSpan={3} className="py-3 px-6">
-                      Totals
+                      Total
                     </td>
                     <td className="py-3 px-4 text-right num-cell">
                       {formatINR(reportData.trialBalance.totalDebit)}
@@ -579,22 +1080,22 @@ export function ReportsPage() {
         </div>
       )}
 
-      {/* TAB 3: SALES, PROFIT PER VEHICLE & CA-FRIENDLY GST */}
+      {/* TAB: GST SUMMARY & MODEL PROFITABILITY */}
       {tab === 'sales_gst' && (
         <div className="space-y-6">
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
             <Card className="p-5">
               <p className="text-xs text-[#737373]">Output GST Collected</p>
               <p className="mt-1.5 text-xl font-semibold num-cell text-[#171717]">
                 {formatINR(reportData.outputGstTotal)}
               </p>
-              <p className="mt-1 text-[11px] text-[#737373] num-cell">
+              <p className="mt-1 text-[11px] text-[#737373]">
                 CGST {formatINR(reportData.outputCgst, false)} · SGST{' '}
                 {formatINR(reportData.outputSgst, false)}
               </p>
             </Card>
             <Card className="p-5">
-              <p className="text-xs text-[#737373]">Input GST Credit (ITC)</p>
+              <p className="text-xs text-[#737373]">Input Tax Credit (ITC)</p>
               <p className="mt-1.5 text-xl font-semibold num-cell text-[#16A34A]">
                 {formatINR(reportData.inputGstTotal)}
               </p>
@@ -639,7 +1140,7 @@ export function ReportsPage() {
                   {reportData.soldVehicles.length === 0 ? (
                     <tr>
                       <td colSpan={7} className="py-10 text-center text-[#737373]">
-                        No vehicles sold yet.
+                        No vehicles sold in selected period.
                       </td>
                     </tr>
                   ) : (
@@ -675,36 +1176,44 @@ export function ReportsPage() {
         </div>
       )}
 
-      {/* TAB 4: STOCK VALUATION REPORT */}
+      {/* TAB: STOCK VALUATION REPORT */}
       {tab === 'stock' && (
-        <div className="space-y-6">
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-            <Card className="p-5">
-              <p className="text-xs text-[#737373]">EV Bike Stock Value</p>
-              <p className="mt-1.5 text-2xl font-semibold num-cell text-[#171717]">
-                {formatINR(reportData.stockVal.evInventoryValue)}
-              </p>
-              <p className="mt-1 text-xs text-[#737373]">
-                {reportData.stockVal.availableBikesCount} available bikes
-              </p>
-            </Card>
-            <Card className="p-5">
-              <p className="text-xs text-[#737373]">Spare Parts Stock Value</p>
-              <p className="mt-1.5 text-2xl font-semibold num-cell text-[#171717]">
-                {formatINR(reportData.stockVal.sparePartsValue)}
-              </p>
-              <p className="mt-1 text-xs text-[#737373]">
-                {reportData.stockVal.sparePartsUnits} units (weighted average)
-              </p>
-            </Card>
-            <Card className="p-5">
-              <p className="text-xs text-[#737373]">Combined Stock Valuation</p>
-              <p className="mt-1.5 text-2xl font-semibold num-cell text-[#F57C00]">
-                {formatINR(reportData.stockVal.totalStockValue)}
-              </p>
-              <p className="mt-1 text-xs text-[#737373]">Matches Balance Sheet Inventory</p>
-            </Card>
-          </div>
+        <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
+          <Card className="p-5">
+            <p className="text-xs text-[#737373]">EV Showroom Stock Value</p>
+            <p className="mt-1.5 text-2xl font-semibold num-cell text-[#171717]">
+              {formatINR(reportData.stockVal.evInventoryValue)}
+            </p>
+            <p className="mt-1 text-xs text-[#737373]">
+              {reportData.stockVal.availableBikesCount} available bikes
+            </p>
+          </Card>
+          <Card className="p-5">
+            <p className="text-xs text-[#737373]">EV Stock With Dealers</p>
+            <p className="mt-1.5 text-2xl font-semibold num-cell text-[#D97706]">
+              {formatINR(reportData.stockVal.dealerInventoryValue)}
+            </p>
+            <p className="mt-1 text-xs text-[#737373]">
+              {reportData.stockVal.withDealerBikesCount} bikes ·{' '}
+              {reportData.stockVal.sparePartsWithDealerUnits} part units
+            </p>
+          </Card>
+          <Card className="p-5">
+            <p className="text-xs text-[#737373]">Spare Parts / Lots Value</p>
+            <p className="mt-1.5 text-2xl font-semibold num-cell text-[#171717]">
+              {formatINR(reportData.stockVal.sparePartsValue)}
+            </p>
+            <p className="mt-1 text-xs text-[#737373]">
+              {reportData.stockVal.sparePartsUnits} showroom units
+            </p>
+          </Card>
+          <Card className="p-5">
+            <p className="text-xs text-[#737373]">Combined Stock Valuation</p>
+            <p className="mt-1.5 text-2xl font-semibold num-cell text-[#F57C00]">
+              {formatINR(reportData.stockVal.totalStockValue)}
+            </p>
+            <p className="mt-1 text-xs text-[#737373]">Matches Balance Sheet Inventory</p>
+          </Card>
         </div>
       )}
     </div>

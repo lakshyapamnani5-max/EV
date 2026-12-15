@@ -34,6 +34,7 @@ export interface ProfitAndLossReport {
   evSales: number;
   spareSales: number;
   otherIncome: number;
+  creditNotesAdjustment: number;
   totalRevenue: number;
   cogsEv: number;
   cogsSpares: number;
@@ -179,9 +180,10 @@ export function computeAccountBalances(
     };
   }
 
-  for (const entry of Object.values(journalEntries)) {
-    if (dateFilter?.from && entry.date < dateFilter.from) continue;
-    if (dateFilter?.to && entry.date > dateFilter.to) continue;
+  for (const entry of Object.values(journalEntries || {})) {
+    const entryDay = (entry.date || '').trim().slice(0, 10);
+    if (dateFilter?.from && entryDay < dateFilter.from.slice(0, 10)) continue;
+    if (dateFilter?.to && entryDay > dateFilter.to.slice(0, 10)) continue;
     for (const line of entry.lines) {
       const target = balances[line.accountCode];
       if (!target) continue;
@@ -242,14 +244,27 @@ export function computeProfitAndLoss(
   const evSales = bal['4001'].balance;
   const spareSales = bal['4002'].balance;
   const otherIncome = bal['4010'].balance;
-  const totalRevenue = round2(evSales + spareSales + otherIncome);
+  const creditNotesAdjustment = bal['4020'].balance; // negative when credit notes debited
+  const totalRevenue = round2(evSales + spareSales + otherIncome + creditNotesAdjustment);
 
   const cogsEv = bal['5001'].balance;
   const cogsSpares = bal['5002'].balance;
   const totalCogs = round2(cogsEv + cogsSpares);
   const grossProfit = round2(totalRevenue - totalCogs);
 
-  const operatingExpenseCodes = ['5100', '5200', '5300', '5400', '5500', '5600', '5700', '5710'];
+  const operatingExpenseCodes = [
+    '5100',
+    '5200',
+    '5300',
+    '5400',
+    '5500',
+    '5510',
+    '5520',
+    '5600',
+    '5700',
+    '5710',
+    '5800',
+  ];
   const expenses = operatingExpenseCodes
     .map((code) => ({ code, name: bal[code].name, amount: bal[code].balance }))
     .filter((e) => Math.abs(e.amount) >= 0.01);
@@ -261,6 +276,7 @@ export function computeProfitAndLoss(
     evSales,
     spareSales,
     otherIncome,
+    creditNotesAdjustment,
     totalRevenue,
     cogsEv,
     cogsSpares,
@@ -293,7 +309,6 @@ export function computeBalanceSheet(
     .map((a) => ({
       code: a.code,
       name: a.name,
-      // Owner drawings (3002) reduces equity; credit-normal balance already negative when debited
       amount: a.balance,
     }))
     .sort((a, b) => a.code.localeCompare(b.code));

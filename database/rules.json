@@ -2,78 +2,134 @@
   "rules": {
     ".read": false,
     ".write": false,
+    "userDirectory": {
+      ".read": "auth != null && root.child('businesses').child('ev_dealership_v1').child('users').child(auth.uid).child('isPlatformAdmin').val() === true",
+      "$uid": {
+        ".read": "auth != null && (auth.uid === $uid || root.child('businesses').child('ev_dealership_v1').child('users').child(auth.uid).child('isPlatformAdmin').val() === true)",
+        ".write": "auth != null && (root.child('businesses').child('ev_dealership_v1').child('users').child(auth.uid).child('isPlatformAdmin').val() === true || (newData.child('businessId').isString() && root.child('businesses').child(newData.child('businessId').val()).child('users').child(auth.uid).child('role').val() === 'owner' && root.child('businesses').child(newData.child('businessId').val()).child('users').child(auth.uid).child('status').val() === 'active'))"
+      }
+    },
+    "platformAccounts": {
+      ".read": "auth != null && root.child('businesses').child('ev_dealership_v1').child('users').child(auth.uid).child('isPlatformAdmin').val() === true",
+      "$uid": {
+        ".read": "auth != null && (auth.uid === $uid || root.child('businesses').child('ev_dealership_v1').child('users').child(auth.uid).child('isPlatformAdmin').val() === true)",
+        ".write": "auth != null && root.child('businesses').child('ev_dealership_v1').child('users').child(auth.uid).child('isPlatformAdmin').val() === true"
+      }
+    },
+    "platformConfig": {
+      "upi": {
+        ".read": "auth != null",
+        ".write": "auth != null && root.child('businesses').child('ev_dealership_v1').child('users').child(auth.uid).child('isPlatformAdmin').val() === true"
+      },
+      "paymentRequests": {
+        ".read": "auth != null && root.child('businesses').child('ev_dealership_v1').child('users').child(auth.uid).child('isPlatformAdmin').val() === true",
+        "$reqId": {
+          ".read": "auth != null && (data.child('uid').val() === auth.uid || root.child('businesses').child('ev_dealership_v1').child('users').child(auth.uid).child('isPlatformAdmin').val() === true)",
+          ".write": "auth != null && (root.child('businesses').child('ev_dealership_v1').child('users').child(auth.uid).child('isPlatformAdmin').val() === true || (!data.exists() && newData.child('uid').val() === auth.uid && newData.child('status').val() === 'Pending'))"
+        }
+      }
+    },
     "businesses": {
       "$businessId": {
         "profile": {
-          ".read": "auth != null && root.child('businesses').child($businessId).child('users').child(auth.uid).child('status').val() === 'active'",
-          ".write": "auth != null && root.child('businesses').child($businessId).child('users').child(auth.uid).child('role').val() === 'owner' && root.child('businesses').child($businessId).child('users').child(auth.uid).child('status').val() === 'active'"
+          ".read": "auth != null && (root.child('businesses').child($businessId).child('users').child(auth.uid).child('status').val() === 'active' || root.child('businesses').child('ev_dealership_v1').child('users').child(auth.uid).child('isPlatformAdmin').val() === true)",
+          ".write": "auth != null && (root.child('businesses').child('ev_dealership_v1').child('users').child(auth.uid).child('isPlatformAdmin').val() === true || (root.child('businesses').child($businessId).child('users').child(auth.uid).child('role').val() === 'owner' && root.child('businesses').child($businessId).child('users').child(auth.uid).child('status').val() === 'active') || (!data.exists() && root.child('userDirectory').child(auth.uid).child('businessId').val() === $businessId))"
         },
         "settings": {
-          ".read": "auth != null && root.child('businesses').child($businessId).child('users').child(auth.uid).child('status').val() === 'active'",
-          ".write": "auth != null && root.child('businesses').child($businessId).child('users').child(auth.uid).child('role').val() === 'owner' && root.child('businesses').child($businessId).child('users').child(auth.uid).child('status').val() === 'active'"
+          ".read": "auth != null && (root.child('businesses').child($businessId).child('users').child(auth.uid).child('status').val() === 'active' || root.child('businesses').child('ev_dealership_v1').child('users').child(auth.uid).child('isPlatformAdmin').val() === true)",
+          ".write": "auth != null && (root.child('businesses').child('ev_dealership_v1').child('users').child(auth.uid).child('isPlatformAdmin').val() === true || (root.child('businesses').child($businessId).child('users').child(auth.uid).child('role').val() === 'owner' && root.child('businesses').child($businessId).child('users').child(auth.uid).child('status').val() === 'active') || (!data.exists() && root.child('userDirectory').child(auth.uid).child('businessId').val() === $businessId))"
+        },
+        "ownerSecurity": {
+          ".read": false,
+          ".write": false
         },
         "branches": {
-          ".read": "auth != null && root.child('businesses').child($businessId).child('users').child(auth.uid).child('status').val() === 'active'",
-          ".write": "auth != null && root.child('businesses').child($businessId).child('users').child(auth.uid).child('role').val() === 'owner'"
+          ".read": "auth != null && (root.child('businesses').child($businessId).child('users').child(auth.uid).child('status').val() === 'active' || root.child('businesses').child('ev_dealership_v1').child('users').child(auth.uid).child('isPlatformAdmin').val() === true)",
+          ".write": "auth != null && (root.child('businesses').child('ev_dealership_v1').child('users').child(auth.uid).child('isPlatformAdmin').val() === true || root.child('businesses').child($businessId).child('users').child(auth.uid).child('role').val() === 'owner' || (!data.exists() && root.child('userDirectory').child(auth.uid).child('businessId').val() === $businessId))"
         },
         "users": {
-          ".read": "auth != null && root.child('businesses').child($businessId).child('users').child(auth.uid).child('status').val() === 'active'",
+          ".read": "auth != null && (root.child('businesses').child($businessId).child('users').child(auth.uid).child('status').val() === 'active' || root.child('businesses').child('ev_dealership_v1').child('users').child(auth.uid).child('isPlatformAdmin').val() === true)",
           "$uid": {
-            ".write": "auth != null && root.child('businesses').child($businessId).child('users').child(auth.uid).child('role').val() === 'owner' && newData.child('role').val() !== 'owner'"
+            ".write": "auth != null && ((root.child('businesses').child($businessId).child('users').child(auth.uid).child('role').val() === 'owner' && newData.child('role').val() !== 'owner') || (root.child('businesses').child('ev_dealership_v1').child('users').child(auth.uid).child('isPlatformAdmin').val() === true && newData.child('isPlatformAdmin').val() !== true) || (!data.exists() && auth.uid === $uid && root.child('userDirectory').child(auth.uid).child('businessId').val() === $businessId && newData.child('isPlatformAdmin').val() !== true))"
           }
         },
         "vehicles": {
-          ".read": "auth != null && (root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('stock').val() === true || root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('billing').val() === true)",
+          ".read": "auth != null && (root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('stock').val() === true || root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('billing').val() === true || root.child('businesses').child('ev_dealership_v1').child('users').child(auth.uid).child('isPlatformAdmin').val() === true)",
           ".write": false,
-          ".indexOn": ["chassisNumber", "motorNumber", "status", "branchId", "brand", "purchaseDate"]
+          ".indexOn": ["chassisNumber", "motorNumber", "controllerNumber", "status", "assignedDealerId", "branchId", "brand", "purchaseDate", "gstRate"]
         },
         "spareParts": {
-          ".read": "auth != null && (root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('stock').val() === true || root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('billing').val() === true || root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('purchases').val() === true)",
+          ".read": "auth != null && (root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('stock').val() === true || root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('billing').val() === true || root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('purchases').val() === true || root.child('businesses').child('ev_dealership_v1').child('users').child(auth.uid).child('isPlatformAdmin').val() === true)",
           ".write": false,
-          ".indexOn": ["sku", "barcode", "category", "branchId", "availableQty"]
+          ".indexOn": ["sku", "barcode", "category", "productCategory", "branchId", "availableQty"]
+        },
+        "stockLots": {
+          ".read": "auth != null && (root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('stock').val() === true || root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('billing').val() === true || root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('purchases').val() === true || root.child('businesses').child('ev_dealership_v1').child('users').child(auth.uid).child('isPlatformAdmin').val() === true)",
+          ".write": false,
+          ".indexOn": ["itemId", "productCategory", "gstRate", "purchaseDate", "supplierId", "status", "branchId"]
         },
         "stockMovements": {
-          ".read": "auth != null && root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('stock').val() === true",
+          ".read": "auth != null && (root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('stock').val() === true || root.child('businesses').child('ev_dealership_v1').child('users').child(auth.uid).child('isPlatformAdmin').val() === true)",
           ".write": false,
-          ".indexOn": ["date", "itemId", "branchId", "referenceId"]
+          ".indexOn": ["date", "itemId", "lotId", "movementType", "branchId", "referenceId"]
+        },
+        "stockAdjustments": {
+          ".read": "auth != null && (root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('stock').val() === true || root.child('businesses').child($businessId).child('users').child(auth.uid).child('role').val() === 'owner' || root.child('businesses').child('ev_dealership_v1').child('users').child(auth.uid).child('isPlatformAdmin').val() === true)",
+          ".write": false,
+          ".indexOn": ["date", "itemId", "reason", "authorizedByUid", "branchId"]
         },
         "parties": {
-          ".read": "auth != null && root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('parties').val() === true",
+          ".read": "auth != null && (root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('parties').val() === true || root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('billing').val() === true || root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('purchases').val() === true || root.child('businesses').child('ev_dealership_v1').child('users').child(auth.uid).child('isPlatformAdmin').val() === true)",
           ".write": false,
           ".indexOn": ["category", "mobile", "name", "branchId"]
         },
-        "partyLedgers": {
-          ".read": "auth != null && root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('parties').val() === true",
+        "customerKyc": {
+          ".read": "auth != null && root.child('businesses').child($businessId).child('users').child(auth.uid).child('status').val() === 'active' && (root.child('businesses').child($businessId).child('users').child(auth.uid).child('role').val() === 'owner' || root.child('businesses').child($businessId).child('users').child(auth.uid).child('role').val() === 'manager')",
           ".write": false,
-          ".indexOn": ["partyId", "date", "branchId"]
+          ".indexOn": ["partyId"]
+        },
+        "partyLedgers": {
+          ".read": "auth != null && (root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('parties').val() === true || root.child('businesses').child('ev_dealership_v1').child('users').child(auth.uid).child('isPlatformAdmin').val() === true)",
+          ".write": false,
+          ".indexOn": ["partyId", "date", "entryType", "branchId"]
         },
         "purchases": {
-          ".read": "auth != null && root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('purchases').val() === true",
+          ".read": "auth != null && (root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('purchases').val() === true || root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('reports').val() === true || root.child('businesses').child('ev_dealership_v1').child('users').child(auth.uid).child('isPlatformAdmin').val() === true)",
           ".write": false,
-          ".indexOn": ["purchaseDate", "supplierId", "status", "branchId"]
+          ".indexOn": ["purchaseDate", "purchaseCategory", "supplierId", "status", "branchId"]
         },
         "sales": {
-          ".read": "auth != null && (root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('billing').val() === true || root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('reports').val() === true)",
+          ".read": "auth != null && (root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('billing').val() === true || root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('reports').val() === true || root.child('businesses').child('ev_dealership_v1').child('users').child(auth.uid).child('isPlatformAdmin').val() === true)",
           ".write": false,
-          ".indexOn": ["invoiceDate", "invoiceNumber", "customerId", "status", "branchId"]
+          ".indexOn": ["invoiceDate", "invoiceNumber", "invoiceType", "transactionType", "customerId", "status", "branchId"]
+        },
+        "creditNotes": {
+          ".read": "auth != null && (root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('billing').val() === true || root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('parties').val() === true || root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('reports').val() === true || root.child('businesses').child('ev_dealership_v1').child('users').child(auth.uid).child('isPlatformAdmin').val() === true)",
+          ".write": false,
+          ".indexOn": ["date", "customerId", "originalInvoiceId", "type", "branchId"]
+        },
+        "dealerAssignments": {
+          ".read": "auth != null && (root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('stock').val() === true || root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('billing').val() === true || root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('parties').val() === true || root.child('businesses').child('ev_dealership_v1').child('users').child(auth.uid).child('isPlatformAdmin').val() === true)",
+          ".write": false,
+          ".indexOn": ["dealerId", "itemId", "status", "dispatchDate", "branchId"]
         },
         "payments": {
-          ".read": "auth != null && (root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('money').val() === true || root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('reports').val() === true)",
+          ".read": "auth != null && (root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('money').val() === true || root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('reports').val() === true || root.child('businesses').child('ev_dealership_v1').child('users').child(auth.uid).child('isPlatformAdmin').val() === true)",
           ".write": false,
-          ".indexOn": ["date", "category", "partyId", "branchId"]
+          ".indexOn": ["date", "category", "expenseCategory", "mode", "partyId", "branchId"]
         },
         "journalEntries": {
-          ".read": "auth != null && root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('reports').val() === true",
+          ".read": "auth != null && (root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('reports').val() === true || root.child('businesses').child('ev_dealership_v1').child('users').child(auth.uid).child('isPlatformAdmin').val() === true)",
           ".write": false,
           ".indexOn": ["date", "sourceType", "sourceId", "branchId"]
         },
         "dailyClosings": {
-          ".read": "auth != null && (root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('money').val() === true || root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('reports').val() === true)",
+          ".read": "auth != null && (root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('money').val() === true || root.child('businesses').child($businessId).child('users').child(auth.uid).child('permissions').child('reports').val() === true || root.child('businesses').child('ev_dealership_v1').child('users').child(auth.uid).child('isPlatformAdmin').val() === true)",
           ".write": false,
           ".indexOn": ["date", "branchId"]
         },
         "notifications": {
-          ".read": "auth != null && root.child('businesses').child($businessId).child('users').child(auth.uid).child('status').val() === 'active'",
+          ".read": "auth != null && (root.child('businesses').child($businessId).child('users').child(auth.uid).child('status').val() === 'active' || root.child('businesses').child('ev_dealership_v1').child('users').child(auth.uid).child('isPlatformAdmin').val() === true)",
           "$notificationId": {
             "read": {
               ".write": "auth != null && root.child('businesses').child($businessId).child('users').child(auth.uid).child('status').val() === 'active' && newData.isBoolean()"
@@ -81,21 +137,21 @@
           }
         },
         "auditLogs": {
-          ".read": "auth != null && (root.child('businesses').child($businessId).child('users').child(auth.uid).child('role').val() === 'owner' || root.child('businesses').child($businessId).child('users').child(auth.uid).child('role').val() === 'accountant')",
+          ".read": "auth != null && (root.child('businesses').child($businessId).child('users').child(auth.uid).child('role').val() === 'owner' || root.child('businesses').child($businessId).child('users').child(auth.uid).child('role').val() === 'accountant' || root.child('businesses').child('ev_dealership_v1').child('users').child(auth.uid).child('isPlatformAdmin').val() === true)",
           ".write": false,
           ".indexOn": ["createdAt", "entityType", "actorUid"]
         },
         "activeSessions": {
-          ".read": "auth != null && root.child('businesses').child($businessId).child('users').child(auth.uid).child('role').val() === 'owner'",
+          ".read": "auth != null && (root.child('businesses').child($businessId).child('users').child(auth.uid).child('role').val() === 'owner' || root.child('businesses').child('ev_dealership_v1').child('users').child(auth.uid).child('isPlatformAdmin').val() === true)",
           "$uid": {
-            ".read": "auth != null && (auth.uid === $uid || root.child('businesses').child($businessId).child('users').child(auth.uid).child('role').val() === 'owner')",
+            ".read": "auth != null && (auth.uid === $uid || root.child('businesses').child($businessId).child('users').child(auth.uid).child('role').val() === 'owner' || root.child('businesses').child('ev_dealership_v1').child('users').child(auth.uid).child('isPlatformAdmin').val() === true)",
             "$sessionId": {
-              ".write": "auth != null && (auth.uid === $uid || root.child('businesses').child($businessId).child('users').child(auth.uid).child('role').val() === 'owner')"
+              ".write": "auth != null && (auth.uid === $uid || root.child('businesses').child($businessId).child('users').child(auth.uid).child('role').val() === 'owner' || root.child('businesses').child('ev_dealership_v1').child('users').child(auth.uid).child('isPlatformAdmin').val() === true)"
             }
           }
         },
         "indexes": {
-          ".read": "auth != null && root.child('businesses').child($businessId).child('users').child(auth.uid).child('status').val() === 'active'",
+          ".read": "auth != null && (root.child('businesses').child($businessId).child('users').child(auth.uid).child('status').val() === 'active' || root.child('businesses').child('ev_dealership_v1').child('users').child(auth.uid).child('isPlatformAdmin').val() === true)",
           ".write": false
         }
       }

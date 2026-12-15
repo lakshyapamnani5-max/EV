@@ -1,14 +1,19 @@
 {
   "description": "Firebase Realtime Database lookup and query indexes for VoltEdge EV Dealership ERP",
   "indexes": {
-    "businesses/$businessId/vehicles": ["chassisNumber", "motorNumber", "status", "branchId", "brand", "purchaseDate"],
-    "businesses/$businessId/spareParts": ["sku", "barcode", "category", "branchId", "availableQty"],
-    "businesses/$businessId/stockMovements": ["date", "itemId", "branchId", "referenceId"],
+    "businesses/$businessId/vehicles": ["chassisNumber", "motorNumber", "controllerNumber", "status", "assignedDealerId", "branchId", "brand", "purchaseDate", "gstRate"],
+    "businesses/$businessId/spareParts": ["sku", "barcode", "category", "productCategory", "branchId", "availableQty"],
+    "businesses/$businessId/stockLots": ["itemId", "productCategory", "gstRate", "purchaseDate", "supplierId", "status", "branchId"],
+    "businesses/$businessId/stockMovements": ["date", "itemId", "lotId", "movementType", "branchId", "referenceId"],
+    "businesses/$businessId/stockAdjustments": ["date", "itemId", "reason", "authorizedByUid", "branchId"],
     "businesses/$businessId/parties": ["category", "mobile", "name", "branchId"],
-    "businesses/$businessId/partyLedgers": ["partyId", "date", "branchId"],
-    "businesses/$businessId/purchases": ["purchaseDate", "supplierId", "status", "branchId"],
-    "businesses/$businessId/sales": ["invoiceDate", "invoiceNumber", "customerId", "status", "branchId"],
-    "businesses/$businessId/payments": ["date", "category", "partyId", "branchId"],
+    "businesses/$businessId/customerKyc": ["partyId"],
+    "businesses/$businessId/partyLedgers": ["partyId", "date", "entryType", "branchId"],
+    "businesses/$businessId/purchases": ["purchaseDate", "purchaseCategory", "supplierId", "status", "branchId"],
+    "businesses/$businessId/sales": ["invoiceDate", "invoiceNumber", "invoiceType", "transactionType", "customerId", "status", "branchId"],
+    "businesses/$businessId/creditNotes": ["date", "customerId", "originalInvoiceId", "type", "branchId"],
+    "businesses/$businessId/dealerAssignments": ["dealerId", "itemId", "status", "dispatchDate", "branchId"],
+    "businesses/$businessId/payments": ["date", "category", "expenseCategory", "mode", "partyId", "branchId"],
     "businesses/$businessId/journalEntries": ["date", "sourceType", "sourceId", "branchId"],
     "businesses/$businessId/dailyClosings": ["date", "branchId"],
     "businesses/$businessId/auditLogs": ["createdAt", "entityType", "actorUid"]
@@ -17,6 +22,7 @@
     "chassisToVehicleId": "businesses/$businessId/indexes/chassisToVehicleId/$normalizedChassis",
     "motorToVehicleId": "businesses/$businessId/indexes/motorToVehicleId/$normalizedMotor",
     "skuToSparePartId": "businesses/$businessId/indexes/skuToSparePartId/$normalizedSku",
+    "invoiceNumbers": "businesses/$businessId/indexes/invoiceNumbers/$normalizedInvoiceNumber",
     "operationIds": "businesses/$businessId/indexes/operationIds/$operationId"
   }
 }
