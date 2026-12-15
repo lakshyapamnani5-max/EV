@@ -1266,6 +1266,10 @@ export const erpClient = {
           sparesParticulars: (payload.sparesParticulars as never[]) || undefined,
           customerUpdates: (payload.customerUpdates as never) || undefined,
           notes: payload.notes ? String(payload.notes) : undefined,
+          deliveryNote: payload.deliveryNote ? String(payload.deliveryNote) : undefined,
+          deliveryNoteDate: payload.deliveryNoteDate ? String(payload.deliveryNoteDate) : undefined,
+          termsOfDelivery: payload.termsOfDelivery ? String(payload.termsOfDelivery) : undefined,
+          deliveryDescription: payload.deliveryDescription ? String(payload.deliveryDescription) : undefined,
           items: (payload.items as never[]) || [],
         });
         createdId = out.invoice.id;

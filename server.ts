@@ -1137,6 +1137,10 @@ async function startServer() {
           sparesParticulars: Array.isArray(req.body?.sparesParticulars) ? req.body.sparesParticulars : undefined,
           customerUpdates: req.body?.customerUpdates || undefined,
           notes: req.body?.notes ? String(req.body.notes) : undefined,
+          deliveryNote: req.body?.deliveryNote ? String(req.body.deliveryNote) : undefined,
+          deliveryNoteDate: req.body?.deliveryNoteDate ? String(req.body.deliveryNoteDate) : undefined,
+          termsOfDelivery: req.body?.termsOfDelivery ? String(req.body.termsOfDelivery) : undefined,
+          deliveryDescription: req.body?.deliveryDescription ? String(req.body.deliveryDescription) : undefined,
           items: Array.isArray(req.body?.items) ? req.body.items : [],
         })
       );

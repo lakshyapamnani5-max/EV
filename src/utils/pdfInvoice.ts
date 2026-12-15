@@ -420,9 +420,12 @@ export function buildInvoicePdfDocument(invoice: SaleInvoiceRecord, profile: Bus
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(6.3);
   doc.text('Delivery Note', midX + 4, r2Y + 7);
-  if (invoice.transactionType === 'DEALER_APPROVAL') {
+  const delNoteVal =
+    invoice.deliveryNote ||
+    (invoice.transactionType === 'DEALER_APPROVAL' ? 'Dealer / Approval' : '');
+  if (delNoteVal) {
     doc.setFont('helvetica', 'bold');
-    doc.text('Dealer / Approval', midX + 4, r2Y + 15);
+    doc.text(delNoteVal.slice(0, 26), midX + 4, r2Y + 15);
   }
   doc.setFont('helvetica', 'normal');
   doc.text('Mode/Terms of Payment', colPayMid + 4, r2Y + 7);
@@ -455,6 +458,11 @@ export function buildInvoicePdfDocument(invoice: SaleInvoiceRecord, profile: Bus
   doc.line(midX, r5Y + r5H, rightX, r5Y + r5H);
   doc.text('Dispatch Doc No.', midX + 4, r5Y + 7);
   doc.text('Delivery Note Date', colPayMid + 4, r5Y + 7);
+  if (invoice.deliveryNoteDate) {
+    doc.setFont('helvetica', 'bold');
+    doc.text(formatDateIN(invoice.deliveryNoteDate), colPayMid + 4, r5Y + 15);
+    doc.setFont('helvetica', 'normal');
+  }
 
   const r6H = 18;
   const r6Y = r5Y + r5H;
@@ -933,18 +941,15 @@ export function buildInvoicePdfDocument(invoice: SaleInvoiceRecord, profile: Bus
   doc.text('Declaration', col0 + 4, footerTopY + 9);
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(6.3);
-  doc.text(
-    'We declare that this invoice shows the actual price of the goods',
-    col0 + 4,
-    footerTopY + 18
-  );
-  doc.text('described and that all particulars are true and correct.', col0 + 4, footerTopY + 26);
-  doc.text(
-    'Accounts managed by J B Fin Solutions (Phone- 9422479508)',
-    col0 + 4,
-    footerTopY + 36
-  );
-  doc.text('-Streamlining your financial growth', col0 + 4, footerTopY + 44);
+  const declText =
+    profile.invoiceDeclaration?.trim() ||
+    'We declare that this invoice shows the actual price of the goods described and that all particulars are true and correct.';
+  const declLines = doc.splitTextToSize(declText, midX - col0 - 10);
+  doc.text(declLines.slice(0, 3), col0 + 4, footerTopY + 18);
+  if (profile.invoiceFooterNote?.trim()) {
+    const noteLines = doc.splitTextToSize(profile.invoiceFooterNote.trim(), midX - col0 - 10);
+    doc.text(noteLines.slice(0, 2), col0 + 4, footerTopY + 42);
+  }
 
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(7);
@@ -952,12 +957,20 @@ export function buildInvoicePdfDocument(invoice: SaleInvoiceRecord, profile: Bus
 
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(6.4);
-  doc.text('Bank Name', midX + 4, footerTopY + 18);
-  doc.text(': Axis Bank Limited', midX + 70, footerTopY + 18);
-  doc.text('A/c No.', midX + 4, footerTopY + 26);
-  doc.text(': 922020062715589', midX + 70, footerTopY + 26);
-  doc.text('Branch & IFS Code', midX + 4, footerTopY + 34);
-  doc.text(': ULHASNAGAR 4 NETAJI & UTIB0004255', midX + 70, footerTopY + 34);
+  if (profile.bankName || profile.bankAccountNumber || profile.bankBranchIfsc) {
+    if (profile.bankName) {
+      doc.text('Bank Name', midX + 4, footerTopY + 18);
+      doc.text(`: ${profile.bankName}`, midX + 70, footerTopY + 18);
+    }
+    if (profile.bankAccountNumber) {
+      doc.text('A/c No.', midX + 4, footerTopY + 26);
+      doc.text(`: ${profile.bankAccountNumber}`, midX + 70, footerTopY + 26);
+    }
+    if (profile.bankBranchIfsc) {
+      doc.text('Branch & IFS Code', midX + 4, footerTopY + 34);
+      doc.text(`: ${profile.bankBranchIfsc}`, midX + 70, footerTopY + 34);
+    }
+  }
 
   const signDividerY = footerTopY + 38;
   doc.line(midX, signDividerY, rightX, signDividerY);

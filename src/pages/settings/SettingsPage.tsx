@@ -70,6 +70,12 @@ export function SettingsPage() {
     email: state?.profile.email || '',
     gstin: state?.profile.gstin || '',
     stateCode: state?.profile.stateCode || '27',
+    bankName: state?.profile.bankName || '',
+    bankAccountNumber: state?.profile.bankAccountNumber || '',
+    bankBranchIfsc: state?.profile.bankBranchIfsc || '',
+    defaultWarrantyText: state?.profile.defaultWarrantyText || '',
+    invoiceDeclaration: state?.profile.invoiceDeclaration || '',
+    invoiceFooterNote: state?.profile.invoiceFooterNote || '',
     branchName: primaryBranch?.branchName || '',
     branchAddress: primaryBranch?.address || '',
     branchContact: primaryBranch?.contactNumber || '',
@@ -196,6 +202,12 @@ export function SettingsPage() {
           gstin: profileForm.gstin,
           state: st?.name || state.profile.state,
           stateCode: profileForm.stateCode,
+          bankName: profileForm.bankName.trim() || undefined,
+          bankAccountNumber: profileForm.bankAccountNumber.trim() || undefined,
+          bankBranchIfsc: profileForm.bankBranchIfsc.trim() || undefined,
+          defaultWarrantyText: profileForm.defaultWarrantyText.trim() || undefined,
+          invoiceDeclaration: profileForm.invoiceDeclaration.trim() || undefined,
+          invoiceFooterNote: profileForm.invoiceFooterNote.trim() || undefined,
         },
         branch: {
           branchName: profileForm.branchName,
@@ -698,6 +710,74 @@ export function SettingsPage() {
                       ))}
                     </div>
                   )}
+                </div>
+              </div>
+
+              <div className="pt-4 border-t border-[#F1F5F9] space-y-3">
+                <h4 className="text-xs font-semibold text-[#171717]">
+                  Invoice Bank Details, Warranty &amp; Footer (Fully Editable)
+                </h4>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                  <div>
+                    <Label htmlFor="set-bank-name">Bank Name</Label>
+                    <Input
+                      id="set-bank-name"
+                      value={profileForm.bankName}
+                      onChange={(e) => setProfileForm({ ...profileForm, bankName: e.target.value })}
+                    />
+                  </div>
+                  <div>
+                    <Label htmlFor="set-bank-ac">Bank Account No.</Label>
+                    <Input
+                      id="set-bank-ac"
+                      className="font-mono"
+                      value={profileForm.bankAccountNumber}
+                      onChange={(e) =>
+                        setProfileForm({ ...profileForm, bankAccountNumber: e.target.value })
+                      }
+                    />
+                  </div>
+                  <div>
+                    <Label htmlFor="set-bank-ifsc">Branch &amp; IFSC Code</Label>
+                    <Input
+                      id="set-bank-ifsc"
+                      className="font-mono"
+                      value={profileForm.bankBranchIfsc}
+                      onChange={(e) =>
+                        setProfileForm({ ...profileForm, bankBranchIfsc: e.target.value })
+                      }
+                    />
+                  </div>
+                  <div className="sm:col-span-3">
+                    <Label htmlFor="set-warranty">Default Warranty / Remarks Line (Editable per Invoice)</Label>
+                    <Input
+                      id="set-warranty"
+                      value={profileForm.defaultWarrantyText}
+                      onChange={(e) =>
+                        setProfileForm({ ...profileForm, defaultWarrantyText: e.target.value })
+                      }
+                    />
+                  </div>
+                  <div className="sm:col-span-3">
+                    <Label htmlFor="set-decl">Invoice Declaration</Label>
+                    <Input
+                      id="set-decl"
+                      value={profileForm.invoiceDeclaration}
+                      onChange={(e) =>
+                        setProfileForm({ ...profileForm, invoiceDeclaration: e.target.value })
+                      }
+                    />
+                  </div>
+                  <div className="sm:col-span-3">
+                    <Label htmlFor="set-footer-note">Invoice Footer Note (Optional)</Label>
+                    <Input
+                      id="set-footer-note"
+                      value={profileForm.invoiceFooterNote}
+                      onChange={(e) =>
+                        setProfileForm({ ...profileForm, invoiceFooterNote: e.target.value })
+                      }
+                    />
+                  </div>
                 </div>
               </div>
 

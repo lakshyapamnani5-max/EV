@@ -440,6 +440,10 @@ export interface CreateSaleInput {
   sparesGstRate?: number;
   sparesParticulars?: SparesParticularItem[];
   notes?: string;
+  deliveryNote?: string;
+  deliveryNoteDate?: string;
+  termsOfDelivery?: string;
+  deliveryDescription?: string;
   customerUpdates?: {
     aadhaarNumber?: string;
     panNumber?: string;
@@ -986,6 +990,10 @@ export function processSaleInvoice(
         finalizedAt: input.status === 'Finalized' ? now : undefined,
         operationId: input.operationId,
         notes: input.notes?.trim() || undefined,
+        deliveryNote: input.deliveryNote?.trim() || undefined,
+        deliveryNoteDate: input.deliveryNoteDate?.trim() || undefined,
+        termsOfDelivery: input.termsOfDelivery?.trim() || undefined,
+        deliveryDescription: input.deliveryDescription?.trim() || undefined,
         createdAt: existingDraft ? existingDraft.createdAt : now,
         updatedAt: now,
         createdBy: existingDraft ? existingDraft.createdBy : actor.uid,

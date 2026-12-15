@@ -105,6 +105,10 @@ export function BillingPage() {
   const [paidBank, setPaidBank] = useState('0');
   const [dealerCommission, setDealerCommission] = useState('0');
   const [notes, setNotes] = useState('');
+  const [deliveryNote, setDeliveryNote] = useState('');
+  const [deliveryNoteDate, setDeliveryNoteDate] = useState('');
+  const [termsOfDelivery, setTermsOfDelivery] = useState('');
+  const [deliveryDescription, setDeliveryDescription] = useState('');
 
   // Product Picker & Cart
   const [pickerCategory, setPickerCategory] = useState<PickerCategoryTab>('Electric Vehicles');
@@ -568,22 +572,26 @@ export function BillingPage() {
     setPaidBank('0');
     setDealerCommission('0');
     setNotes('');
+    setDeliveryNote('');
+    setDeliveryNoteDate('');
+    setTermsOfDelivery('');
+    setDeliveryDescription('');
     setCart([]);
     setSparesCombinedAmount('');
     setSparesGstRate('18');
     setSparesGstInclusive(false);
     setShowSparesParticulars(false);
     setSparesParticulars([]);
-    setAdditionalParticulars(['', '', '']);
+    setAdditionalParticulars([state?.profile.defaultWarrantyText || '', '', '']);
     activeOpIdRef.current = generateId('op_inv');
   };
 
   const handleResumeDraft = (inv: SaleInvoiceRecord) => {
-    if (inv.status !== 'Draft') {
-      notify('error', 'Finalized or reversed invoices cannot be edited as drafts.');
+    if (inv.status !== 'Draft' && inv.status !== 'Finalized') {
+      notify('error', 'Cancelled or returned invoices cannot be edited.');
       return;
     }
-    setEditingDraftId(inv.id);
+    setEditingDraftId(inv.status === 'Draft' ? inv.id : null);
     setCustomerId(inv.customerId);
     setCustomerSearch('');
     setInvoiceType(inv.invoiceType);
@@ -600,6 +608,10 @@ export function BillingPage() {
     setPaidBank(String(inv.paidBankAmount || 0));
     setDealerCommission(String(inv.dealerCommission || 0));
     setNotes(inv.notes || '');
+    setDeliveryNote(inv.deliveryNote || '');
+    setDeliveryNoteDate(inv.deliveryNoteDate || '');
+    setTermsOfDelivery(inv.termsOfDelivery || '');
+    setDeliveryDescription(inv.deliveryDescription || '');
     setCart(
       (inv.items || []).map((line) => {
         if (line.itemType === 'vehicle') {
@@ -822,6 +834,10 @@ export function BillingPage() {
             }
           : undefined,
         notes,
+        deliveryNote: deliveryNote.trim() || undefined,
+        deliveryNoteDate: deliveryNoteDate.trim() || undefined,
+        termsOfDelivery: termsOfDelivery.trim() || undefined,
+        deliveryDescription: deliveryDescription.trim() || undefined,
         items: cart.map((c) => ({
           itemType: c.itemType,
           itemId: c.itemId,
@@ -1112,6 +1128,14 @@ export function BillingPage() {
                           </Button>
                           {inv.status === 'Finalized' && (
                             <>
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                title="Edit / Copy into POS"
+                                onClick={() => handleResumeDraft(inv)}
+                              >
+                                <Edit3 className="h-3.5 w-3.5 text-[#525252]" />
+                              </Button>
                               <Button
                                 variant="ghost"
                                 size="sm"
@@ -2059,6 +2083,42 @@ export function BillingPage() {
               />
             </div>
 
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-[#E5E7EB]">
+              <div>
+                <Label htmlFor="pos-del-note">Delivery Note</Label>
+                <Input
+                  id="pos-del-note"
+                  value={deliveryNote}
+                  onChange={(e) => setDeliveryNote(e.target.value)}
+                />
+              </div>
+              <div>
+                <Label htmlFor="pos-del-date">Dated (Delivery Note Date)</Label>
+                <Input
+                  id="pos-del-date"
+                  type="date"
+                  value={deliveryNoteDate}
+                  onChange={(e) => setDeliveryNoteDate(e.target.value)}
+                />
+              </div>
+              <div>
+                <Label htmlFor="pos-del-terms">Terms of Delivery</Label>
+                <Input
+                  id="pos-del-terms"
+                  value={termsOfDelivery}
+                  onChange={(e) => setTermsOfDelivery(e.target.value)}
+                />
+              </div>
+              <div>
+                <Label htmlFor="pos-del-desc">Delivery Description</Label>
+                <Input
+                  id="pos-del-desc"
+                  value={deliveryDescription}
+                  onChange={(e) => setDeliveryDescription(e.target.value)}
+                />
+              </div>
+            </div>
+
             <div className="flex flex-col sm:flex-row gap-2 pt-2">
               <Button
                 type="button"
@@ -2079,6 +2139,119 @@ export function BillingPage() {
                 onClick={() => handleSubmitInvoice('Draft')}
               >
                 {editingDraftId ? 'Update Draft' : 'Save as Draft'}
+              </Button>
+              <Button
+                type="button"
+                variant="secondary"
+                disabled={submitting || !customerId}
+                onClick={() => {
+                  if (!selectedCustomer) return;
+                  const now = Date.now();
+                  const previewDraft: SaleInvoiceRecord = {
+                    id: editingDraftId || 'preview_temp',
+                    businessId: state.profile.id,
+                    branchId: state.profile.id,
+                    invoiceNumber: customInvoiceNumber.trim() || 'PREVIEW',
+                    invoiceType,
+                    invoiceSeries: effectiveSeries,
+                    customBillTypeName: activeCustomBillType?.name,
+                    transactionType,
+                    invoiceDate,
+                    customerId: selectedCustomer.id,
+                    customerName: selectedCustomer.name,
+                    customerMobile: custEdit.mobile || selectedCustomer.mobile,
+                    customerAddress: custEdit.address || selectedCustomer.address,
+                    customerGstin: custEdit.gstin || selectedCustomer.gstin,
+                    dealerCommission:
+                      transactionType === 'DEALER_APPROVAL' ? Number(dealerCommission || 0) : undefined,
+                    isInterState,
+                    items: cart.map((c) => {
+                      const calc = calculateGstLine({
+                        unitAmount: c.unitPrice,
+                        quantity: c.quantity,
+                        discount: c.discount || 0,
+                        gstRate: invoiceType === 'GST' ? c.gstRate : 0,
+                        gstInclusive: c.gstInclusive,
+                        isTaxable: invoiceType === 'GST',
+                        isInterState,
+                      });
+                      return {
+                        id: c.key,
+                        itemType: c.itemType,
+                        productCategory: c.productCategory,
+                        itemId: c.itemId,
+                        lotId: c.lotId,
+                        dealerAssignmentId: c.dealerAssignmentId,
+                        name: c.name,
+                        skuOrChassis: c.chassisNumber || c.subLabel,
+                        motorNumber: c.motorNumber,
+                        controllerNumber: c.controllerNumber,
+                        batterySerialNumber: c.batterySerialNumber,
+                        chargerSerialNumber: c.chargerSerialNumber,
+                        hsnCode: c.itemType === 'vehicle' ? '87112099' : '8714',
+                        quantity: c.quantity,
+                        unitPrice: c.unitPrice,
+                        gstInclusive: c.gstInclusive,
+                        unitCost: 0,
+                        discount: calc.discount,
+                        gstRate: calc.gstRate,
+                        taxableAmount: calc.taxableAmount,
+                        cgstAmount: calc.cgstAmount,
+                        sgstAmount: calc.sgstAmount,
+                        igstAmount: calc.igstAmount,
+                        gstAmount: calc.gstAmount,
+                        lineTotal: calc.finalAmount,
+                      };
+                    }),
+                    sparesCombinedAmount:
+                      !showSparesParticulars && Number(sparesCombinedAmount || 0) > 0
+                        ? Number(sparesCombinedAmount)
+                        : undefined,
+                    sparesParticulars:
+                      showSparesParticulars && sparesParticulars.length > 0
+                        ? sparesParticulars
+                        : undefined,
+                    additionalParticulars: additionalParticulars.map((s) => s.trim()).filter(Boolean),
+                    subtotal: summary.subtotal,
+                    discountTotal: summary.discountTotal,
+                    taxableTotal: summary.taxableTotal,
+                    cgstTotal: summary.cgst,
+                    sgstTotal: summary.sgst,
+                    igstTotal: summary.igst,
+                    gstTotal: summary.gstTotal,
+                    grandTotal: summary.grandTotal,
+                    totalCostOfGoods: 0,
+                    grossProfit: 0,
+                    paymentMethod,
+                    paidCashAmount: Number(paidCash || 0),
+                    paidBankAmount: Number(paidBank || 0),
+                    paidTotal: round2(Number(paidCash || 0) + Number(paidBank || 0)),
+                    balanceDue: round2(
+                      Math.max(
+                        0,
+                        summary.grandTotal -
+                          (transactionType === 'DEALER_APPROVAL' ? Number(dealerCommission || 0) : 0) -
+                          Number(paidCash || 0) -
+                          Number(paidBank || 0)
+                      )
+                    ),
+                    status: 'Draft',
+                    operationId: 'preview',
+                    notes,
+                    deliveryNote: deliveryNote.trim() || undefined,
+                    deliveryNoteDate: deliveryNoteDate.trim() || undefined,
+                    termsOfDelivery: termsOfDelivery.trim() || undefined,
+                    deliveryDescription: deliveryDescription.trim() || undefined,
+                    createdAt: now,
+                    updatedAt: now,
+                    createdBy: user?.uid || 'preview',
+                    updatedBy: user?.uid || 'preview',
+                  };
+                  setPreviewInvoice(previewDraft);
+                }}
+              >
+                <Eye className="h-4 w-4" />
+                <span>Preview</span>
               </Button>
             </div>
           </Card>
@@ -2337,8 +2510,12 @@ export function BillingPage() {
                         <div className="w-1/2 p-1 border-r border-black flex flex-col justify-between">
                           <span className="text-[9px] text-neutral-600">Delivery Note</span>
                           <span className="font-medium text-[9px]">
-                            {previewInvoice.transactionType === 'DEALER_APPROVAL'
-                              ? 'Dealer / Approval'
+                            {previewInvoice.deliveryNote ||
+                              (previewInvoice.transactionType === 'DEALER_APPROVAL'
+                                ? 'Dealer / Approval'
+                                : '')}
+                            {previewInvoice.deliveryNoteDate
+                              ? ` (${formatDateIN(previewInvoice.deliveryNoteDate)})`
                               : ''}
                           </span>
                         </div>
@@ -2743,30 +2920,48 @@ export function BillingPage() {
                       <div>
                         <div className="font-bold underline">Declaration</div>
                         <p className="mt-1 leading-snug">
-                          We declare that this invoice shows the actual price of the goods described
-                          and that all particulars are true and correct.
+                          {state.profile.invoiceDeclaration?.trim() ||
+                            'We declare that this invoice shows the actual price of the goods described and that all particulars are true and correct.'}
                         </p>
                       </div>
-                      <div className="mt-2 text-neutral-700 leading-tight">
-                        Accounts managed by J B Fin Solutions (Phone- 9422479508)
-                        <br />
-                        -Streamlining your financial growth
-                      </div>
+                      {state.profile.invoiceFooterNote?.trim() && (
+                        <div className="mt-2 text-neutral-700 leading-tight whitespace-pre-line">
+                          {state.profile.invoiceFooterNote.trim()}
+                        </div>
+                      )}
                     </div>
 
                     <div className="w-1/2 p-2 flex flex-col justify-between text-[9.5px]">
                       <div>
                         <div className="font-bold text-[10px]">Company&apos;s Bank Details</div>
-                        <div className="grid grid-cols-[100px_1fr] mt-1 gap-y-0.5">
-                          <span className="text-neutral-700">Bank Name</span>
-                          <span className="font-medium">: Axis Bank Limited</span>
-                          <span className="text-neutral-700">A/c No.</span>
-                          <span className="font-mono font-medium">: 922020062715589</span>
-                          <span className="text-neutral-700">Branch &amp; IFS Code</span>
-                          <span className="font-mono font-medium">
-                            : ULHASNAGAR 4 NETAJI &amp; UTIB0004255
-                          </span>
-                        </div>
+                        {(state.profile.bankName ||
+                          state.profile.bankAccountNumber ||
+                          state.profile.bankBranchIfsc) && (
+                          <div className="grid grid-cols-[100px_1fr] mt-1 gap-y-0.5">
+                            {state.profile.bankName && (
+                              <>
+                                <span className="text-neutral-700">Bank Name</span>
+                                <span className="font-medium">: {state.profile.bankName}</span>
+                              </>
+                            )}
+                            {state.profile.bankAccountNumber && (
+                              <>
+                                <span className="text-neutral-700">A/c No.</span>
+                                <span className="font-mono font-medium">
+                                  : {state.profile.bankAccountNumber}
+                                </span>
+                              </>
+                            )}
+                            {state.profile.bankBranchIfsc && (
+                              <>
+                                <span className="text-neutral-700">Branch &amp; IFS Code</span>
+                                <span className="font-mono font-medium">
+                                  : {state.profile.bankBranchIfsc}
+                                </span>
+                              </>
+                            )}
+                          </div>
+                        )}
                       </div>
 
                       <div className="mt-4 pt-1.5 border-t border-neutral-300">

@@ -40,6 +40,12 @@ export interface BusinessProfile {
   gstin: string;
   state: string;
   stateCode: string;
+  bankName?: string;
+  bankAccountNumber?: string;
+  bankBranchIfsc?: string;
+  invoiceDeclaration?: string;
+  invoiceFooterNote?: string;
+  defaultWarrantyText?: string;
   updatedAt: number;
   updatedBy: string;
 }
@@ -581,6 +587,10 @@ export interface SaleInvoiceRecord extends BaseRecord {
   cancelReason?: string;
   cancelledAt?: number;
   notes?: string;
+  deliveryNote?: string;
+  deliveryNoteDate?: string;
+  termsOfDelivery?: string;
+  deliveryDescription?: string;
 }
 
 export type CreditNoteType =
