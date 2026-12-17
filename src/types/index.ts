@@ -258,6 +258,7 @@ export interface SparePartRecord extends BaseRecord {
   availableQty: number;
   withDealerQty?: number;
   minStock: number;
+  isBulkValue?: boolean;
   supplierId?: string;
   supplierName?: string;
   status: RecordStatus;
