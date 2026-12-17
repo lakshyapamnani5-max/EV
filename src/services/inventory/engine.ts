@@ -474,6 +474,7 @@ export function addSparePartRecord(
     sellingPrice: number;
     availableQty: number;
     minStock: number;
+    isBulkValue?: boolean;
     supplierId?: string;
     supplierName?: string;
     purchaseDate?: string;
@@ -533,6 +534,7 @@ export function addSparePartRecord(
     availableQty: Number(input.availableQty),
     withDealerQty: 0,
     minStock: Number(input.minStock),
+    isBulkValue: input.isBulkValue || undefined,
     supplierId: input.supplierId,
     supplierName: input.supplierName,
     createdAt: now,

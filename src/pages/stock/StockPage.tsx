@@ -48,6 +48,13 @@ export function StockPage() {
   // Add Stock Modal (Category Selector -> Specific Form)
   const [addStockOpen, setAddStockOpen] = useState(false);
   const [addCategory, setAddCategory] = useState<StockCategory>('Electric Vehicles');
+  const [spareEntryMode, setSpareEntryMode] = useState<'itemized' | 'bulk'>('itemized');
+  const [bulkSpareForm, setBulkSpareForm] = useState({
+    label: 'Bulk Spare Parts',
+    totalValue: '',
+    gstRate: '18' as '5' | '18',
+    paymentMode: 'Opening' as 'Opening' | 'Cash' | 'Bank' | 'Credit',
+  });
   const [submitting, setSubmitting] = useState(false);
 
   // Category A: Electric Vehicle Form
@@ -449,6 +456,52 @@ export function StockPage() {
         availableQty: '1',
         minStock: '2',
         supplierId: '',
+      });
+    } catch (err) {
+      notify('error', (err as Error).message);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleAddBulkSpare = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const totalVal = Number(bulkSpareForm.totalValue || 0);
+    if (!Number.isFinite(totalVal) || totalVal <= 0) {
+      notify('error', 'Enter a valid bulk spare parts value (₹).');
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const label = bulkSpareForm.label.trim() || 'Bulk Spare Parts';
+      const generatedSku = `BULK-SPARES-${Date.now().toString().slice(-5)}`;
+      const res = (await erpClient.addSparePart({
+        productCategory: 'Spare Parts',
+        name: label,
+        sku: generatedSku,
+        brand: 'Bulk',
+        category: 'Bulk Spare Parts',
+        unit: 'Piece',
+        hsnCode: '87141090',
+        gstRate: Number(bulkSpareForm.gstRate),
+        gstInclusive: false,
+        purchasePrice: 1,
+        sellingPrice: 1,
+        availableQty: totalVal,
+        minStock: 0,
+        isBulkValue: true,
+        isOpeningStock: bulkSpareForm.paymentMode === 'Opening',
+        paymentMode: bulkSpareForm.paymentMode,
+      })) as { state?: BusinessDatabaseState };
+
+      if (res.state) setStateDirectly(res.state);
+      notify('success', `Added ${label} worth ${formatINR(totalVal)} to stock.`);
+      setAddStockOpen(false);
+      setBulkSpareForm({
+        label: 'Bulk Spare Parts',
+        totalValue: '',
+        gstRate: '18',
+        paymentMode: 'Opening',
       });
     } catch (err) {
       notify('error', (err as Error).message);
@@ -1492,7 +1545,90 @@ export function StockPage() {
               </div>
             </form>
           ) : (
-            <form onSubmit={handleAddNonVehicle} className="space-y-4">
+            <div className="space-y-4">
+              {addCategory === 'Spare Parts' && (
+                <SegmentedTabs
+                  value={spareEntryMode}
+                  onChange={setSpareEntryMode}
+                  tabs={[
+                    { id: 'itemized', label: 'Itemized Spare Part' },
+                    { id: 'bulk', label: 'Bulk Spare Parts (By ₹ Value)' },
+                  ]}
+                />
+              )}
+
+              {addCategory === 'Spare Parts' && spareEntryMode === 'bulk' ? (
+                <form onSubmit={handleAddBulkSpare} className="space-y-4">
+                  <p className="text-xs text-[#737373]">
+                    Add a lump-sum spare parts pool (e.g. ₹15,000) without entering individual particulars. Billing subtracts the billed amount and shows remaining value.
+                  </p>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div>
+                      <Label htmlFor="bulk-label">Label / Pool Name</Label>
+                      <Input
+                        id="bulk-label"
+                        required
+                        value={bulkSpareForm.label}
+                        onChange={(e) => setBulkSpareForm({ ...bulkSpareForm, label: e.target.value })}
+                      />
+                    </div>
+                    <div>
+                      <Label htmlFor="bulk-val">Total Stock Value (₹) *</Label>
+                      <Input
+                        id="bulk-val"
+                        type="number"
+                        required
+                        min="1"
+                        step="0.01"
+                        value={bulkSpareForm.totalValue}
+                        onChange={(e) =>
+                          setBulkSpareForm({ ...bulkSpareForm, totalValue: e.target.value })
+                        }
+                      />
+                    </div>
+                    <div>
+                      <Label htmlFor="bulk-gst">GST Rate (%)</Label>
+                      <Select
+                        id="bulk-gst"
+                        value={bulkSpareForm.gstRate}
+                        onChange={(e) =>
+                          setBulkSpareForm({ ...bulkSpareForm, gstRate: e.target.value as '5' | '18' })
+                        }
+                      >
+                        <option value="18">18%</option>
+                        <option value="5">5%</option>
+                      </Select>
+                    </div>
+                    <div>
+                      <Label htmlFor="bulk-pay">Payment / Entry Mode</Label>
+                      <Select
+                        id="bulk-pay"
+                        value={bulkSpareForm.paymentMode}
+                        onChange={(e) =>
+                          setBulkSpareForm({
+                            ...bulkSpareForm,
+                            paymentMode: e.target.value as 'Opening' | 'Cash' | 'Bank' | 'Credit',
+                          })
+                        }
+                      >
+                        <option value="Opening">Opening Stock</option>
+                        <option value="Cash">Cash</option>
+                        <option value="Bank">Bank / UPI</option>
+                        <option value="Credit">Credit</option>
+                      </Select>
+                    </div>
+                  </div>
+                  <div className="flex justify-end gap-2 pt-3 border-t border-[#E5E7EB]">
+                    <Button type="button" variant="secondary" onClick={() => setAddStockOpen(false)}>
+                      Cancel
+                    </Button>
+                    <Button type="submit" disabled={submitting}>
+                      {submitting ? 'Saving...' : 'Add Bulk Spare Parts'}
+                    </Button>
+                  </div>
+                </form>
+              ) : (
+                <form onSubmit={handleAddNonVehicle} className="space-y-4">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div className="sm:col-span-2">
                   <Label htmlFor="it-name">
@@ -1710,7 +1846,9 @@ export function StockPage() {
                   {submitting ? 'Saving...' : `Save ${addCategory}`}
                 </Button>
               </div>
-            </form>
+                </form>
+              )}
+            </div>
           )}
         </div>
       </DialogModal>
